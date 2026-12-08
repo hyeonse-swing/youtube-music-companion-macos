@@ -145,30 +145,35 @@ enum MediaRemoteArtworkBridge {
 
     static func helperPaths() -> (script: URL, library: URL)? {
         let fileManager = FileManager.default
-        let resourceDirectory = Bundle.main.resourceURL
+        let isPackagedApp = Bundle.main.bundleURL.pathExtension == "app"
+
+        if let resourceDirectory = Bundle.main.resourceURL {
+            let bundledScript = resourceDirectory.appendingPathComponent("artwork-bridge.pl")
+            let bundledLibrary = resourceDirectory.appendingPathComponent("YTMusicArtworkBridge.dylib")
+            if fileManager.isReadableFile(atPath: bundledScript.path),
+               fileManager.isReadableFile(atPath: bundledLibrary.path) {
+                return (bundledScript, bundledLibrary)
+            }
+        }
+
+        // Never fall back to the current working directory when running from a packaged .app bundle.
+        guard !isPackagedApp else { return nil }
+
         let currentDirectory = URL(
             fileURLWithPath: fileManager.currentDirectoryPath,
             isDirectory: true
         )
-        let searchDirectories = [
-            resourceDirectory,
-            currentDirectory.appendingPathComponent(".build/artwork-bridge"),
-        ].compactMap { $0 }
-
-        for directory in searchDirectories {
-            let bundledScript = directory.appendingPathComponent("artwork-bridge.pl")
-            let developmentScript = currentDirectory
-                .appendingPathComponent("Support/ArtworkBridge/artwork-bridge.pl")
-            let script = fileManager.isReadableFile(atPath: bundledScript.path)
-                ? bundledScript
-                : developmentScript
-            let library = directory.appendingPathComponent("YTMusicArtworkBridge.dylib")
-            if
-                fileManager.isReadableFile(atPath: script.path),
-                fileManager.isReadableFile(atPath: library.path)
-            {
-                return (script, library)
-            }
+        let buildDirectory = currentDirectory.appendingPathComponent(".build/artwork-bridge")
+        let bundledScript = buildDirectory.appendingPathComponent("artwork-bridge.pl")
+        let developmentScript = currentDirectory
+            .appendingPathComponent("Support/ArtworkBridge/artwork-bridge.pl")
+        let script = fileManager.isReadableFile(atPath: bundledScript.path)
+            ? bundledScript
+            : developmentScript
+        let library = buildDirectory.appendingPathComponent("YTMusicArtworkBridge.dylib")
+        if fileManager.isReadableFile(atPath: script.path),
+           fileManager.isReadableFile(atPath: library.path) {
+            return (script, library)
         }
         return nil
     }

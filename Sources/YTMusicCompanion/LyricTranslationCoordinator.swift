@@ -1,7 +1,9 @@
 import AppKit
 import Combine
 import SwiftUI
+#if canImport(Translation)
 import Translation
+#endif
 
 /// A persistent translation host that is independent from the transparent lyric
 /// overlay. The small panel is shown only while macOS needs to prepare or download
@@ -101,6 +103,7 @@ struct LyricTranslationCoordinator: View {
 
     @ViewBuilder
     var body: some View {
+        #if canImport(Translation)
         if #available(macOS 15.0, *), let request {
             LyricTranslationTaskHost(
                 model: model,
@@ -117,9 +120,16 @@ struct LyricTranslationCoordinator: View {
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
         }
+        #else
+        Color.clear
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        #endif
     }
 }
 
+#if canImport(Translation)
 @available(macOS 15.0, *)
 private struct LyricTranslationTaskHost: View {
     let model: PlayerModel
@@ -198,3 +208,4 @@ private struct LyricTranslationTaskHost: View {
         )
     }
 }
+#endif

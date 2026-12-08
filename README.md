@@ -30,6 +30,13 @@ A focused macOS menu-bar app for the installed YouTube Music web app. It:
 
 Other players and ordinary browser tabs are intentionally ignored.
 
+## Download
+
+Download the latest packaged macOS app (`.zip` / `.dmg`) from [GitHub Releases](https://github.com/hyeonse-swing/youtube-music-companion-macos/releases/latest).
+
+- **Minimum macOS**: macOS 13 (Ventura)+
+- **On-device lyric translation**: macOS 15 (Sequoia)+ (Apple Translation framework)
+
 ## YouTube Music priority
 
 While Companion and the installed YouTube Music player are running, Companion

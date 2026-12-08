@@ -147,8 +147,24 @@ cat > "${BUNDLE}/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-echo "==> Ad-hoc code-signing..."
-codesign --force --deep --sign - "${BUNDLE}" >/dev/null 2>&1 || echo "    (codesign skipped)"
+PREFERRED_SIGN_IDENTITY="YT Music Companion Local Development"
+SIGN_IDENTITY="${YTMC_CODESIGN_IDENTITY:-${CODE_SIGN_IDENTITY:-}}"
+if [[ -z "${SIGN_IDENTITY}" ]]; then
+    if security find-identity -v -p codesigning 2>/dev/null | grep -F "\"${PREFERRED_SIGN_IDENTITY}\"" >/dev/null; then
+        SIGN_IDENTITY="${PREFERRED_SIGN_IDENTITY}"
+    else
+        SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(.*\)"/\1/p' | head -n 1 | tr -d '\r')"
+    fi
+fi
+
+if [[ -n "${SIGN_IDENTITY}" ]]; then
+    echo "==> Code-signing with identity: ${SIGN_IDENTITY}..."
+    codesign --force --deep --sign "${SIGN_IDENTITY}" "${BUNDLE}"
+else
+    echo "==> Ad-hoc code-signing..."
+    echo "    (Warning: ad-hoc signing may reset macOS Accessibility permissions after rebuilds. Set YTMC_CODESIGN_IDENTITY to keep permissions.)"
+    codesign --force --deep --sign - "${BUNDLE}" >/dev/null 2>&1 || echo "    (codesign skipped)"
+fi
 
 echo "==> Verifying standalone resources..."
 RESOURCE_CHECK_OUTPUT="$("${BUNDLE}/Contents/MacOS/${APP}" --check-resources)"

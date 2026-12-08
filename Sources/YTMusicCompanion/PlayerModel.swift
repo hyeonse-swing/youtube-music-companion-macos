@@ -1,6 +1,8 @@
 import SwiftUI
 import Combine
+#if canImport(Translation)
 import Translation
+#endif
 
 /// Ties together: polling MediaRemote → fetching lyrics → tracking the current line.
 @MainActor
@@ -1496,6 +1498,7 @@ final class PlayerModel: ObservableObject {
         refreshRuntimeDiagnostics()
     }
 
+    #if canImport(Translation)
     @available(macOS 15.0, *)
     func translateLyrics(
         using session: TranslationSession,
@@ -1591,6 +1594,7 @@ final class PlayerModel: ObservableObject {
             lyricTranslationRequest = nil
         }
     }
+    #endif
 
     private func updateTranslationCacheStatistics(
         _ statistics: LyricsCacheStatistics
