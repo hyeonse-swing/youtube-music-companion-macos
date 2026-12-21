@@ -8,6 +8,7 @@ private enum SettingsTab: String, CaseIterable, Identifiable {
     case lyrics = "Lyrics"
     case metadata = "Metadata"
     case discord = "Discord"
+    case listening = "Listening"
     case diagnostics = "Diagnostics"
 
     var id: Self { self }
@@ -27,7 +28,7 @@ private struct CompanionSettingsView: View {
             }
             .labelsHidden()
             .pickerStyle(.segmented)
-            .frame(width: 540)
+            .frame(maxWidth: 630)
 
             selectedContent
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -48,6 +49,8 @@ private struct CompanionSettingsView: View {
             MetadataSettingsView(model: model)
         case .discord:
             DiscordSettingsView(model: model)
+        case .listening:
+            ListeningDashboard(history: model.listeningHistory)
         case .diagnostics:
             DiagnosticsSettingsView(model: model)
         }
@@ -136,8 +139,9 @@ private struct SettingsEmptyState: View {
 private struct LyricsSettingsView: View {
     @ObservedObject var model: PlayerModel
     @State private var confirmsResetAllTiming = false
-    @State private var confirmsRemoveCustomLyrics = false
+    @State private var removalRequest: LyricsRemovalRequest?
     @State private var fileAlert: LyricsFileAlert?
+    @State private var timingDraft: LyricTimingDraft?
 
     var body: some View {
         Form {
@@ -187,14 +191,12 @@ private struct LyricsSettingsView: View {
                 }
 
                 Toggle(
-                    "Show karaoke line progress",
+                    "Karaoke highlighting",
                     isOn: $model.karaokeModeEnabled
                 )
                 Text(
                     AppLocalization.string(
-                        "Highlights the current line from left to right using line timestamps. "
-                            + "It estimates the pacing because standard LRC files do not "
-                            + "contain word-level timing.",
+                        "Enhanced LRC highlights each word at its timestamp. Standard LRC uses estimated line progress.",
                         language: model.appLanguage
                     )
                 )
@@ -347,58 +349,63 @@ private struct LyricsSettingsView: View {
                         .disabled(!model.hasNowPlaying)
                     Button("Reset All…") { confirmsResetAllTiming = true }
                 }
+                Button(localized("Edit Lyric Timing…")) {
+                    timingDraft = model.makeLyricTimingDraft()
+                }
+                .disabled(!model.canExportLyrics)
             }
 
             Section("Local Lyrics") {
-                LabeledContent("Current source") {
-                    Label(
-                        model.customLyricsSourceName
-                            ?? AppLocalization.string(
-                                "Online or saved lyrics",
-                                language: model.appLanguage
-                            ),
-                        systemImage: model.hasCustomLyrics
-                            ? "doc.badge.checkmark"
-                            : "network"
+                Picker(
+                    "Current source",
+                    selection: Binding(
+                        get: { model.lyricVersion },
+                        set: { model.useLyricVersion($0) }
                     )
-                    .lineLimit(1)
-                    .help(
-                        model.customLyricsSourceName
-                            ?? AppLocalization.string(
-                                "Lyrics selected from LRCLIB",
-                                language: model.appLanguage
-                            )
-                    )
+                ) {
+                    Text(localized("Online Lyrics")).tag(LyricVersion.online)
+                    if model.importedLyrics != nil {
+                        Text(localized("Imported Lyrics")).tag(LyricVersion.imported)
+                    }
+                    if model.timingEdits != nil {
+                        Text(localized("Timing Edits")).tag(LyricVersion.timingEdits)
+                    }
+                }
+                .disabled(model.lyricTrackTarget == nil)
+
+                if let imported = model.importedLyrics {
+                    LabeledContent(localized("Imported Lyrics")) {
+                        Text(imported.sourceName)
+                            .lineLimit(1)
+                            .help(imported.sourceName)
+                    }
+                } else if !model.hasNowPlaying {
+                    Text(localized("Start a song to import or export its synced lyrics."))
+                        .foregroundStyle(.secondary)
                 }
 
                 HStack {
-                    Text(
-                        AppLocalization.string(
-                            model.hasNowPlaying
-                                ? "Imported LRC files are copied to this Mac and pinned to this song."
-                                : "Start a song to import or export its synced lyrics.",
-                            language: model.appLanguage
-                        )
-                    )
-                    .foregroundStyle(.secondary)
-                    Spacer()
-                    Button(
-                        AppLocalization.string(
-                            model.hasCustomLyrics ? "Replace LRC…" : "Import LRC…",
-                            language: model.appLanguage
-                        )
-                    ) {
+                    Button(localized(model.importedLyrics == nil ? "Import LRC…" : "Replace LRC…")) {
                         importLyrics()
                     }
-                    .disabled(!model.hasNowPlaying)
-                    Button("Export Current…") {
-                        exportLyrics()
-                    }
-                    .disabled(!model.canExportLyrics)
-                    if model.hasCustomLyrics {
-                        Button("Use Online…", role: .destructive) {
-                            confirmsRemoveCustomLyrics = true
+                    .disabled(model.lyricTrackTarget == nil)
+                    Button("Export Current…") { exportLyrics() }
+                        .disabled(!model.canExportLyrics)
+                    Spacer()
+                    if model.importedLyrics != nil || model.timingEdits != nil {
+                        Menu(localized("Manage Local Lyrics")) {
+                            if model.importedLyrics != nil {
+                                Button(localized("Remove Imported Lyrics"), role: .destructive) {
+                                    requestLyricRemoval(.imported)
+                                }
+                            }
+                            if model.timingEdits != nil {
+                                Button(localized("Remove Timing Edits…"), role: .destructive) {
+                                    requestLyricRemoval(.timingEdits)
+                                }
+                            }
                         }
+                        .disabled(model.lyricTrackTarget == nil)
                     }
                 }
             }
@@ -414,23 +421,28 @@ private struct LyricsSettingsView: View {
         } message: {
             Text("This clears the timing adjustment for every song and the learned default.")
         }
-        .alert("Use online lyrics instead?", isPresented: $confirmsRemoveCustomLyrics) {
+        .alert(
+            localized("Remove Local Lyrics?"),
+            isPresented: Binding(
+                get: { removalRequest != nil },
+                set: { if !$0 { removalRequest = nil } }
+            ),
+            presenting: removalRequest
+        ) { request in
             Button("Cancel", role: .cancel) {}
-            Button("Remove Imported Lyrics", role: .destructive) {
+            Button(localized("Remove"), role: .destructive) {
                 do {
-                    try model.removeCustomLyrics()
+                    try model.removeLocalLyrics(request.kind, target: request.target)
                 } catch {
-                    fileAlert = LyricsFileAlert(
-                        title: AppLocalization.string(
-                            "Couldn’t Remove Lyrics",
-                            language: model.appLanguage
-                        ),
-                        message: error.localizedDescription
-                    )
+                    showLyricsError("Couldn’t Remove Lyrics", error: error)
                 }
             }
-        } message: {
-            Text("The imported file for this song will be removed from the app.")
+        } message: { request in
+            Text(AppLocalization.format(
+                "Remove the local lyrics for %@ from this app?",
+                language: model.appLanguage,
+                arguments: request.target.name
+            ))
         }
         .alert(item: $fileAlert) { item in
             Alert(
@@ -438,6 +450,9 @@ private struct LyricsSettingsView: View {
                 message: Text(item.message),
                 dismissButton: .default(Text("OK"))
             )
+        }
+        .sheet(item: $timingDraft) { draft in
+            LyricTimingEditor(model: model, draft: draft)
         }
     }
 
@@ -455,7 +470,7 @@ private struct LyricsSettingsView: View {
                 if model.isFetchingLyricCandidates {
                     ProgressView("Finding synced lyrics…")
                         .controlSize(.small)
-                } else if model.hasCustomLyrics {
+                } else if model.lyricVersion == .imported {
                     AppContentUnavailableView(
                         "Using Imported Lyrics",
                         systemImage: "doc.badge.checkmark",
@@ -465,6 +480,9 @@ private struct LyricsSettingsView: View {
                             )
                         )
                     )
+                } else if model.lyricVersion == .timingEdits {
+                    Text(localized("Timing Edits"))
+                        .foregroundStyle(.secondary)
                 } else if !model.lines.isEmpty {
                     AppContentUnavailableView(
                         "Using Saved Lyrics",
@@ -498,14 +516,12 @@ private struct LyricsSettingsView: View {
             }
             .frame(maxWidth: .infinity, minHeight: 180)
         } else {
+            let recommendedID = model.recommendedLyricCandidateID
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     Text(
-                        AppLocalization.string(
-                            model.hasCustomLyrics
-                                ? "Imported lyrics are active. Choose an online version to replace them."
-                                : "Choose the LRCLIB result used for this song. Your choice is remembered.",
-                            language: model.appLanguage
+                        localizedStatusMessage(
+                            fallback: "Choose the LRCLIB result used for this song. Your choice is remembered."
                         )
                     )
                         .foregroundStyle(.secondary)
@@ -518,10 +534,10 @@ private struct LyricsSettingsView: View {
                 }
 
                 List(selection: lyricSelection) {
-                    ForEach(Array(model.lyricCandidates.enumerated()), id: \.element.id) { index, candidate in
+                    ForEach(model.lyricCandidates) { candidate in
                         LyricCandidateRow(
                             candidate: candidate,
-                            isRecommended: index == 0,
+                            isRecommended: recommendedID == candidate.id,
                             isSelected: model.selectedLyricCandidateID == candidate.id,
                             language: model.appLanguage
                         )
@@ -535,41 +551,45 @@ private struct LyricsSettingsView: View {
     }
 
     private var lyricSelection: Binding<String?> {
-        Binding(
+        let target = model.lyricTrackTarget
+        return Binding(
             get: { model.selectedLyricCandidateID },
-            set: { if let id = $0 { model.selectLyricCandidate(id) } }
+            set: { id in
+                if let id, let target, model.isCurrentLyricTrack(target) {
+                    model.selectLyricCandidate(id)
+                }
+            }
         )
     }
 
     private func localizedStatusMessage(fallback: String) -> String {
-        let message = model.lyricCandidateStatusMessage ?? fallback
-        if
-            let sourceName = model.customLyricsSourceName,
-            message == "Using \(sourceName). Imported lyrics stay on this Mac."
-        {
-            return AppLocalization.format(
-                "Using %@. Imported lyrics stay on this Mac.",
-                language: model.appLanguage,
-                arguments: sourceName
-            )
-        }
-        return AppLocalization.string(message, language: model.appLanguage)
+        localized(model.lyricCandidateStatusMessage ?? fallback)
+    }
+
+    private func localized(_ key: String) -> String {
+        AppLocalization.string(key, language: model.appLanguage)
+    }
+
+    private func showLyricsError(_ title: String, error: Error) {
+        fileAlert = LyricsFileAlert(title: localized(title), message: localized(error.localizedDescription))
+    }
+
+    private func requestLyricRemoval(_ kind: CustomLyricsStore.Kind) {
+        guard let target = model.lyricTrackTarget else { return }
+        removalRequest = LyricsRemovalRequest(kind: kind, target: target)
     }
 
     private func importLyrics() {
+        guard let target = model.lyricTrackTarget else { return }
+        let replacing = model.importedLyrics != nil
         let panel = NSOpenPanel()
-        panel.title = AppLocalization.string(
-            model.hasCustomLyrics ? "Replace Imported Lyrics" : "Import Synced Lyrics",
-            language: model.appLanguage
+        panel.title = localized(replacing ? "Replace Imported Lyrics" : "Import Synced Lyrics")
+        panel.message = AppLocalization.format(
+            "Choose a UTF-8 LRC file for %@.",
+            language: model.appLanguage,
+            arguments: target.name
         )
-        panel.message = AppLocalization.string(
-            "Choose a UTF-8 LRC file with timestamped lyric lines.",
-            language: model.appLanguage
-        )
-        panel.prompt = AppLocalization.string(
-            model.hasCustomLyrics ? "Replace" : "Import",
-            language: model.appLanguage
-        )
+        panel.prompt = localized(replacing ? "Replace" : "Import")
         panel.allowedContentTypes = [UTType(filenameExtension: "lrc") ?? .plainText]
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
@@ -577,15 +597,9 @@ private struct LyricsSettingsView: View {
         let completion: (NSApplication.ModalResponse) -> Void = { response in
             guard response == .OK, let url = panel.url else { return }
             do {
-                try model.importCustomLyrics(from: url)
+                try model.importCustomLyrics(from: url, target: target)
             } catch {
-                fileAlert = LyricsFileAlert(
-                    title: AppLocalization.string(
-                        "Couldn’t Import Lyrics",
-                        language: model.appLanguage
-                    ),
-                    message: error.localizedDescription
-                )
+                showLyricsError("Couldn’t Import Lyrics", error: error)
             }
         }
         if let window = NSApp.keyWindow {
@@ -596,6 +610,7 @@ private struct LyricsSettingsView: View {
     }
 
     private func exportLyrics() {
+        guard let snapshot = model.lyricsExportSnapshot() else { return }
         let panel = NSSavePanel()
         panel.title = AppLocalization.string(
             "Export Synced Lyrics",
@@ -610,21 +625,15 @@ private struct LyricsSettingsView: View {
             language: model.appLanguage
         )
         panel.allowedContentTypes = [UTType(filenameExtension: "lrc") ?? .plainText]
-        panel.nameFieldStringValue = model.suggestedLyricsFilename
+        panel.nameFieldStringValue = snapshot.suggestedFilename
         panel.canCreateDirectories = true
 
         let completion: (NSApplication.ModalResponse) -> Void = { response in
             guard response == .OK, let url = panel.url else { return }
             do {
-                try model.exportCurrentLyrics(to: url)
+                try snapshot.write(to: url)
             } catch {
-                fileAlert = LyricsFileAlert(
-                    title: AppLocalization.string(
-                        "Couldn’t Export Lyrics",
-                        language: model.appLanguage
-                    ),
-                    message: error.localizedDescription
-                )
+                showLyricsError("Couldn’t Export Lyrics", error: error)
             }
         }
         if let window = NSApp.keyWindow {
@@ -633,6 +642,11 @@ private struct LyricsSettingsView: View {
             completion(panel.runModal())
         }
     }
+}
+
+private struct LyricsRemovalRequest {
+    let kind: CustomLyricsStore.Kind
+    let target: LyricTrackTarget
 }
 
 private struct LyricsFileAlert: Identifiable {

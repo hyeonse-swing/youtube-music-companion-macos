@@ -1,10 +1,31 @@
 import Foundation
 
+struct LyricTrackTarget: Equatable {
+    let playbackID: UUID
+    let trackKey: String
+    let name: String
+}
+
+struct LyricsExportSnapshot {
+    let track: NowPlaying
+    let lines: [LyricLine]
+
+    var suggestedFilename: String {
+        LyricsFileDocument.suggestedFilename(for: track)
+    }
+
+    func write(to url: URL) throws {
+        try LyricsFileDocument.write(lines: lines, track: track, to: url)
+    }
+}
+
 enum LyricsFileError: Error, Equatable, LocalizedError {
     case invalidEncoding
     case noSyncedLines
     case noCurrentTrack
     case noLyricsToExport
+    case trackChanged
+    case invalidLineTime
 
     var errorDescription: String? {
         switch self {
@@ -16,6 +37,10 @@ enum LyricsFileError: Error, Equatable, LocalizedError {
             "Start a song before importing or exporting lyrics."
         case .noLyricsToExport:
             "There are no synced lyrics to export for this song."
+        case .trackChanged:
+            "The song changed. Reopen this action for the current song."
+        case .invalidLineTime:
+            "Enter a valid start time for every line."
         }
     }
 }
@@ -51,7 +76,7 @@ enum LyricsFileDocument {
         if !output.isEmpty { output.append("") }
 
         output.append(contentsOf: lines.sorted { $0.time < $1.time }.map { line in
-            "\(timestamp(line.time)) \(singleLine(line.text))"
+            "\(timestamp(line.time, precise: line.words != nil)) \(singleLine(line.enhancedText))"
                 .trimmingCharacters(in: .whitespaces)
         })
         return output.joined(separator: "\n") + "\n"
@@ -80,8 +105,12 @@ enum LyricsFileDocument {
         if !value.isEmpty { output.append("[\(key):\(value)]") }
     }
 
-    private static func timestamp(_ time: Double) -> String {
-        let totalCentiseconds = max(0, Int((time * 100).rounded()))
+    private static func timestamp(_ time: Double, precise: Bool) -> String {
+        if precise {
+            let ms = max(0, Int((min(time, Double(Int32.max)) * 1_000).rounded()))
+            return String(format: "[%02ld:%02ld.%03ld]", ms / 60_000, ms / 1_000 % 60, ms % 1_000)
+        }
+        let totalCentiseconds = max(0, Int((min(time, Double(Int32.max)) * 100).rounded()))
         let minutes = totalCentiseconds / 6_000
         let seconds = totalCentiseconds / 100 % 60
         let centiseconds = totalCentiseconds % 100

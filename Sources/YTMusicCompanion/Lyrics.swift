@@ -22,6 +22,14 @@ private final class ConcurrentResult<Value>: @unchecked Sendable {
 struct LyricLine: Equatable, Codable {
     let time: Double   // seconds
     let text: String   // may be empty (instrumental break → shown as ♪)
+    // Optional for backwards compatibility with saved and imported plain LRC.
+    let words: [LyricWordCue]?
+
+    init(time: Double, text: String, words: [LyricWordCue]? = nil) {
+        self.time = time
+        self.text = text
+        self.words = words
+    }
 }
 
 enum LyricScript: String, Equatable {
@@ -87,26 +95,63 @@ enum LRCLIB {
     // iTunes lookup so both HTTP clients send one consistent User-Agent.
     static let userAgent = AppConfiguration.userAgent
 
-    /// Resolve synced lyrics for a track. `/api/get` returns LRCLIB's single
-    /// canonical match (correct timing); we fetch that AND the search candidates
-    /// concurrently. The canonical defines the trusted start time. If the user
-    /// prefers romanised lyrics, we swap in a romanised candidate ONLY when its
-    /// first line agrees with the canonical's (so a shifted upload can never sneak
-    /// in). Synchronous (shells out to `curl`) — call from a background queue.
-    /// Returns the resolved synced lyrics, or `nil` when the lookup failed
-    /// transiently (a 504/non-JSON/network error somewhere in the attempt chain
-    /// while no lyrics were found) — `nil` must NOT be cached, so the next poll
-    /// retries. A non-nil result (possibly `[]`) is definitive: LRCLIB was reached
-    /// and either has no synced lyrics for this track or returned the ones below.
+    /// Returns a confidently matched version, an empty list if none matched, or
+    /// nil if the request failed. Runs synchronously off the main thread.
     static func fetchSynced(for track: NowPlaying) -> [LyricLine]? {
-        fetchCandidates(for: track)?.first?.lines
+        guard let candidates = fetchCandidates(for: track) else { return nil }
+        return recommendedCandidate(in: candidates, for: track)?.lines ?? []
     }
 
-    /// Returns every plausible synced-lyrics result for the current recording,
-    /// with the automatic recommendation first. The caller can expose the rest to
-    /// the user without re-querying or attempting to reconstruct LRCLIB metadata.
+    /// The user can choose any result, including versions with uncertain metadata.
     static func fetchCandidates(for track: NowPlaying) -> [LyricCandidate]? {
         fetchCandidates(for: track, cancellation: CancellationToken())
+    }
+
+    static func recommendedCandidate(
+        in candidates: [LyricCandidate],
+        for track: NowPlaying
+    ) -> LyricCandidate? {
+        guard track.duration.isFinite, track.duration > 0 else { return nil }
+        let titles = titleMatchKeys(track.title)
+        let artists = artistMatchKeys(track.artist)
+        return candidates.first { candidate in
+            candidate.duration > 0
+                && abs(candidate.duration - track.duration) <= 3
+                && !titles.isDisjoint(with: titleMatchKeys(candidate.title))
+                && !artists.isDisjoint(with: artistMatchKeys(candidate.artist))
+        }
+    }
+
+    private static func titleMatchKeys(_ title: String) -> Set<String> {
+        let labels = title.components(separatedBy: " - ")
+        let isBilingual = labels.count == 2 && areBilingual(labels[0], labels[1])
+        return Set(([title] + (isBilingual ? labels : [])).map(matchKey).filter { !$0.isEmpty })
+    }
+
+    private static func artistMatchKeys(_ artist: String) -> Set<String> {
+        let primaryLabel = normalizedArtist(artist)
+        let bracketedLabel = String(artist.dropFirst(primaryLabel.count))
+            .trimmingCharacters(in: CharacterSet(charactersIn: " ()"))
+        let labels = areBilingual(primaryLabel, bracketedLabel)
+            ? [artist, primaryLabel, bracketedLabel]
+            : [artist]
+        return Set(labels.map(matchKey).filter { !$0.isEmpty })
+    }
+
+    private static func matchKey(_ label: String) -> String {
+        label.split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+            .folding(options: [.caseInsensitive, .widthInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+            .precomposedStringWithCanonicalMapping
+    }
+
+    private static func areBilingual(_ first: String, _ second: String) -> Bool {
+        let eastAsian = #"\p{Han}|\p{Hiragana}|\p{Katakana}|\p{Hangul}"#
+        let latin = #"\p{Latin}"#
+        let firstHasEastAsian = first.range(of: eastAsian, options: .regularExpression) != nil
+        let secondHasEastAsian = second.range(of: eastAsian, options: .regularExpression) != nil
+        return firstHasEastAsian != secondHasEastAsian
+            && (firstHasEastAsian ? second : first).range(of: latin, options: .regularExpression) != nil
     }
 
     static func fetchCandidates(
@@ -322,7 +367,7 @@ enum LRCLIB {
             .init(name: "artist_name", value: artist),
             .init(name: "track_name", value: title),
             .init(name: "album_name", value: track.album),
-            .init(name: "duration", value: String(Int(track.duration.rounded()))),
+            .init(name: "duration", value: String(Int(exactly: track.duration.rounded()) ?? 0)),
         ]
         guard case .value(let json) = getJSON(
             comps.url,
@@ -331,7 +376,7 @@ enum LRCLIB {
         // Definitive JSON answer (possibly a 404 object, or a hit without synced
         // lyrics): not a failure, just no usable canonical.
         guard let dict = json as? [String: Any] else { return (nil, false) }
-        return (makeCandidate(from: dict, fallbackTrack: track), false)
+        return (makeCandidate(from: dict), false)
     }
 
     // MARK: - /api/search
@@ -355,25 +400,24 @@ enum LRCLIB {
         guard let arr = json as? [[String: Any]] else { return ([], false) }
 
         let wantTitle = title.lowercased()
-        let scored = arr.compactMap { hit -> (Int, Double, LyricCandidate)? in
+        let wantArtist = matchKey(artist)
+        let scored = arr.compactMap { hit -> (Int, Int, Double, LyricCandidate)? in
             let dur = (hit["duration"] as? NSNumber)?.doubleValue ?? 0
-            let delta = abs(dur - track.duration)
-            if track.duration > 0 && delta > 7 { return nil }   // not the same cut
-            guard let candidate = makeCandidate(from: hit, fallbackTrack: track) else { return nil }
+            let delta = dur > 0 && track.duration > 0 ? abs(dur - track.duration) : .infinity
+            if delta.isFinite && delta > 7 { return nil }
+            guard let candidate = makeCandidate(from: hit) else { return nil }
             let name = (hit["trackName"] as? String ?? "").lowercased()
             let titleRank = name == wantTitle ? 0 : (name.hasPrefix(wantTitle) ? 1 : 2)
-            return (titleRank, delta, candidate)
+            let artistRank = matchKey(candidate.artist) == wantArtist ? 0 : 1
+            return (titleRank, artistRank, delta, candidate)
         }
         let ranked = scored
-            .sorted { ($0.0, $0.1) < ($1.0, $1.1) }
-            .map(\.2)
+            .sorted { ($0.0, $0.1, $0.2) < ($1.0, $1.1, $1.2) }
+            .map(\.3)
         return (ranked, false)
     }
 
-    private static func makeCandidate(
-        from hit: [String: Any],
-        fallbackTrack: NowPlaying
-    ) -> LyricCandidate? {
+    private static func makeCandidate(from hit: [String: Any]) -> LyricCandidate? {
         guard
             let synced = hit["syncedLyrics"] as? String,
             !synced.isEmpty
@@ -381,12 +425,12 @@ enum LRCLIB {
         let lines = parseLRC(synced)
         guard !lines.isEmpty else { return nil }
 
-        let title = hit["trackName"] as? String ?? fallbackTrack.title
-        let artist = hit["artistName"] as? String ?? fallbackTrack.artist
-        let album = hit["albumName"] as? String ?? fallbackTrack.album
-        let duration = (hit["duration"] as? NSNumber)?.doubleValue ?? fallbackTrack.duration
+        let title = hit["trackName"] as? String ?? ""
+        let artist = hit["artistName"] as? String ?? ""
+        let album = hit["albumName"] as? String ?? ""
+        let duration = (hit["duration"] as? NSNumber)?.doubleValue ?? 0
         let remoteID = (hit["id"] as? NSNumber)?.stringValue
-        let fallbackID = [artist, title, album, String(Int(duration.rounded()))]
+        let fallbackID = [artist, title, album, String(Int(exactly: duration.rounded()) ?? 0)]
             .joined(separator: "|")
 
         return LyricCandidate(
@@ -470,34 +514,20 @@ enum LRCLIB {
 
     /// `[mm:ss.xx]` timestamp tag. Compiled once, reused across every parse.
     private static let tagRegex = try! NSRegularExpression(pattern: #"\[(\d+):(\d{2}(?:\.\d+)?)\]"#)
-    /// Enhanced LRC uses these tags for individual words. The overlay renders
-    /// line timing, so the tags must not appear in the lyric text.
-    private static let wordTagRegex = try! NSRegularExpression(pattern: #"<\d+:\d{2}(?:\.\d+)?>"#)
-
-    /// Parses `[mm:ss.xx] text` lines (a line can carry multiple timestamps).
+    /// Parse a repeated line once, keeping its word timings relative to its
+    /// first timestamp so repeats and per-line edits stay in sync.
     static func parseLRC(_ raw: String) -> [LyricLine] {
-        let tag = tagRegex
         var out: [LyricLine] = []
-
         for line in raw.components(separatedBy: .newlines) {
             let ns = line as NSString
-            let matches = tag.matches(in: line, range: NSRange(location: 0, length: ns.length))
+            let matches = tagRegex.matches(in: line, range: NSRange(location: 0, length: ns.length))
             guard let last = matches.last else { continue }
-
-            let rawText = ns
-                .substring(from: last.range.location + last.range.length)
-            let text = wordTagRegex
-                .stringByReplacingMatches(
-                    in: rawText,
-                    range: NSRange(location: 0, length: (rawText as NSString).length),
-                    withTemplate: ""
-                )
-                .trimmingCharacters(in: .whitespaces)
-
-            for m in matches {
-                let mm = Double(ns.substring(with: m.range(at: 1))) ?? 0
-                let ss = Double(ns.substring(with: m.range(at: 2))) ?? 0
-                out.append(LyricLine(time: mm * 60 + ss, text: text))
+            let starts = matches.compactMap { LyricWordCue.timestamp(in: ns, match: $0) }
+            guard let first = starts.first else { continue }
+            let rawText = ns.substring(from: NSMaxRange(last.range))
+            let (text, words) = LyricWordCue.parse(rawText, startingAt: first)
+            for time in starts {
+                out.append(LyricLine(time: time, text: text, words: words))
             }
         }
         return out.sorted { $0.time < $1.time }
