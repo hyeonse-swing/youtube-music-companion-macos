@@ -57,6 +57,7 @@ struct CompanionPreferences {
     private static let trackOffsetsKey = "syncTrackOffsets"
     private static let learnedOffsetKey = "syncLearnedOffset"
     private static let lyricSelectionsKey = "lyricsCandidateSelections"
+    private static let lyricVersionsKey = "lyricsSourceVersions"
     private static let discordDetailsTemplateKey = "discordDetailsTemplate"
     private static let discordStateTemplateKey = "discordStateTemplate"
     private static let discordImageTextTemplateKey = "discordImageTextTemplate"
@@ -79,6 +80,7 @@ struct CompanionPreferences {
     private let defaults: UserDefaults
     private var trackOffsets: [String: Double]
     private var lyricSelections: [String: String]
+    private var lyricVersions: [String: String]
     private var discordPrivateTrackFingerprints: Set<String>
     private var discordPrivateSourceFingerprints: Set<String>
     private var discordPrivateTrackAliases: [String: String]
@@ -286,6 +288,7 @@ struct CompanionPreferences {
         trackOffsets = (defaults.dictionary(forKey: Self.trackOffsetsKey) ?? [:])
             .compactMapValues { ($0 as? NSNumber)?.doubleValue }
         lyricSelections = defaults.dictionary(forKey: Self.lyricSelectionsKey) as? [String: String] ?? [:]
+        lyricVersions = defaults.dictionary(forKey: Self.lyricVersionsKey) as? [String: String] ?? [:]
         let storedPrivateFingerprints = Set(
             defaults.stringArray(forKey: Self.discordPrivateTrackFingerprintsKey) ?? []
         )
@@ -331,6 +334,16 @@ struct CompanionPreferences {
     mutating func selectLyricCandidate(_ candidateID: String, for trackKey: String) {
         lyricSelections[trackKey] = candidateID
         defaults.set(lyricSelections, forKey: Self.lyricSelectionsKey)
+    }
+
+    func lyricVersion(for trackKey: String) -> LyricVersion? {
+        lyricVersions[trackKey].flatMap(LyricVersion.init(rawValue:))
+    }
+
+    mutating func selectLyricVersion(_ version: LyricVersion, for trackKey: String) {
+        guard lyricVersions[trackKey] != version.rawValue else { return }
+        lyricVersions[trackKey] = version.rawValue
+        defaults.set(lyricVersions, forKey: Self.lyricVersionsKey)
     }
 
     mutating func resetDiscordPresenceConfiguration() {

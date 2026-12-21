@@ -1,6 +1,12 @@
 import CryptoKit
 import Foundation
 
+enum LyricVersion: String {
+    case online
+    case imported
+    case timingEdits
+}
+
 struct CustomLyricsDocument: Codable, Equatable {
     let sourceName: String
     let lines: [LyricLine]
@@ -10,6 +16,18 @@ struct CustomLyricsDocument: Codable, Equatable {
 /// re-downloadable LRCLIB cache. Clearing cached lyrics must never remove a file
 /// the user explicitly attached to a song.
 enum CustomLyricsStore {
+    enum Kind {
+        case imported
+        case timingEdits
+
+        var version: LyricVersion {
+            switch self {
+            case .imported: .imported
+            case .timingEdits: .timingEdits
+            }
+        }
+    }
+
     static var overrideDirectory: URL?
 
     private static let defaultDirectory: URL? = {
@@ -27,31 +45,39 @@ enum CustomLyricsStore {
         return directory
     }()
 
-    static func load(_ trackKey: String) -> CustomLyricsDocument? {
+    static func load(_ trackKey: String, kind: Kind = .imported) -> CustomLyricsDocument? {
         guard
-            let url = try? fileURL(for: trackKey),
+            let url = try? fileURL(for: trackKey, kind: kind),
             let data = try? Data(contentsOf: url)
         else { return nil }
         return try? JSONDecoder().decode(CustomLyricsDocument.self, from: data)
     }
 
-    static func save(_ document: CustomLyricsDocument, for trackKey: String) throws {
+    static func save(
+        _ document: CustomLyricsDocument,
+        for trackKey: String,
+        kind: Kind = .imported
+    ) throws {
         let data = try JSONEncoder().encode(document)
-        try data.write(to: fileURL(for: trackKey), options: .atomic)
+        try data.write(to: fileURL(for: trackKey, kind: kind), options: .atomic)
     }
 
-    static func remove(for trackKey: String) throws {
-        let url = try fileURL(for: trackKey)
-        guard FileManager.default.fileExists(atPath: url.path) else { return }
-        try FileManager.default.removeItem(at: url)
+    static func remove(for trackKey: String, kind: Kind = .imported) throws {
+        let url = try fileURL(for: trackKey, kind: kind)
+        do {
+            try FileManager.default.removeItem(at: url)
+        } catch let error as CocoaError where error.code == .fileNoSuchFile {
+            // Repeated removal succeeds once the file is absent.
+        }
     }
 
-    private static func fileURL(for trackKey: String) throws -> URL {
+    private static func fileURL(for trackKey: String, kind: Kind) throws -> URL {
         guard let directory = try directory() else {
             throw CocoaError(.fileNoSuchFile)
         }
         let digest = SHA256.hash(data: Data(trackKey.utf8))
-        let filename = digest.map { String(format: "%02x", $0) }.joined()
+        let trackFilename = digest.map { String(format: "%02x", $0) }.joined()
+        let filename = kind == .imported ? trackFilename : "\(trackFilename)-timing"
         return directory.appendingPathComponent(filename).appendingPathExtension("json")
     }
 

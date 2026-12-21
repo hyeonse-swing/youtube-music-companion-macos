@@ -10,6 +10,11 @@ struct LyricsCacheStatistics: Equatable {
     }
 }
 
+struct SavedOnlineLyrics: Codable {
+    let candidateID: String?
+    let lines: [LyricLine]
+}
+
 /// On-disk persistence for resolved lyrics, layered behind `PlayerModel`'s
 /// in-memory `lyricsCache`. We mostly replay our own library, and LRCLIB is
 /// often slow (and 504s under concurrent load), so a track resolved once should
@@ -17,11 +22,10 @@ struct LyricsCacheStatistics: Equatable {
 ///
 /// One JSON file per track under Caches, named by a SHA-256 of the `trackKey`
 /// (which is free-form `"artist|title|album"` and can't be a filename directly). This
-/// is a generic key→`[LyricLine]` store; the *policy* of what's worth persisting
-/// lives in the caller (`PlayerModel`), which writes only tracks it actually
-/// found lyrics for — real lyrics never go stale, whereas an empty result can
-/// (a new release gets lyrics added later), so empties stay in memory only and
-/// transient failures (504/non-JSON/network) are never written at all.
+/// stores the selected online candidate alongside its lines. PlayerModel writes
+/// only manually selected or confidently matched candidates. A legacy line-only
+/// entry can restore a remembered manual choice. Automatic results created
+/// before matching was validated are resolved again when a track plays.
 ///
 /// Caches (not Application Support) is deliberate: this is re-derivable data, so
 /// it's fine for the OS to purge it under disk pressure — we just refetch.
@@ -66,28 +70,41 @@ enum LyricsCache {
         return dir.appendingPathComponent(name).appendingPathExtension("json")
     }
 
-    /// The cached lyrics for a track, or nil if no result was ever stored for it.
-    /// A stored empty array is a real cached answer ("no synced lyrics") and
-    /// returns `[]`; only a missing/unreadable file returns nil. Reading a small
-    /// JSON file is cheap enough to call on the main thread on a track change.
     static func load(_ trackKey: String) -> [LyricLine]? {
-        guard let url = fileURL(for: trackKey),
-              let data = try? Data(contentsOf: url) else { return nil }
-        guard let lines = try? JSONDecoder().decode([LyricLine].self, from: data) else {
-            statisticsLock.withLock {
-                try? FileManager.default.removeItem(at: url)
-                cachedStatistics = nil
-            }
-            return nil
-        }
-        return lines
+        selection(for: trackKey)?.lines
     }
 
-    /// Persist a definitive result (lyrics, or a genuine empty). Best-effort and
-    /// atomic: a write failure just means the next session refetches.
-    static func save(_ lines: [LyricLine], for trackKey: String) {
+    static func selection(
+        for trackKey: String,
+        legacyCandidateID: String? = nil
+    ) -> SavedOnlineLyrics? {
         guard let url = fileURL(for: trackKey),
-              let data = encodedData(lines) else { return }
+              let data = try? Data(contentsOf: url) else { return nil }
+        let decoder = JSONDecoder()
+        if let selection = try? decoder.decode(SavedOnlineLyrics.self, from: data) {
+            return selection
+        }
+        if let lines = try? decoder.decode([LyricLine].self, from: data) {
+            guard let legacyCandidateID else { return nil }
+            return SavedOnlineLyrics(candidateID: legacyCandidateID, lines: lines)
+        }
+
+        statisticsLock.withLock {
+            // A concurrent save can replace what we just read.
+            if (try? Data(contentsOf: url)) == data {
+                try? FileManager.default.removeItem(at: url)
+            }
+            cachedStatistics = nil
+        }
+        return nil
+    }
+
+    /// A write failure leaves the current selection usable for this session.
+    static func save(_ lines: [LyricLine], for trackKey: String, candidateID: String? = nil) {
+        guard let url = fileURL(for: trackKey),
+              let data = encodedData(SavedOnlineLyrics(candidateID: candidateID, lines: lines)) else {
+            return
+        }
         if let existing = try? Data(contentsOf: url), existing == data {
             return
         }

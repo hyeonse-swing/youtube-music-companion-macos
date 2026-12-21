@@ -105,9 +105,20 @@ final class PlayerModelLifecycleTests: XCTestCase {
     }
 
     func testUnchangedRuntimeDiagnosticsAreNotRepublished() {
+        let storage = LifecycleLyricsStorage()
+        defer { storage.restore() }
         let suiteName = "PlayerModelDiagnosticsTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
+        let lines = [LyricLine(time: 1, text: "test")]
+        LyricsCache.save(lines, for: "diagnostics fixture")
+        LyricTranslationCache.save(
+            ["테스트"],
+            for: "diagnostics fixture",
+            targetLanguage: "ko",
+            tone: .naturalLyrics,
+            sourceLines: lines
+        )
         let model = PlayerModel(
             presenceController: DiscordPresenceController(
                 publisher: LifecyclePresencePublisher()
@@ -115,6 +126,8 @@ final class PlayerModelLifecycleTests: XCTestCase {
             defaults: defaults
         )
         model.clearSavedLyricsCache()
+        XCTAssertEqual(LyricsCache.statistics().fileCount, 0)
+        XCTAssertEqual(LyricTranslationCache.statistics().fileCount, 0)
         var publicationCount = 0
         let observation = model.$runtimeDiagnostics
             .dropFirst()
@@ -206,17 +219,215 @@ final class PlayerModelLifecycleTests: XCTestCase {
         model.start()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
             XCTAssertEqual(model.lines.first?.text, "custom")
-            XCTAssertEqual(model.customLyricsSourceName, "pinned.lrc")
+            XCTAssertEqual(model.importedLyrics?.sourceName, "pinned.lrc")
             loaded.fulfill()
         }
         wait(for: [loaded], timeout: 1)
 
-        try model.removeCustomLyrics()
+        try model.removeLocalLyrics(.imported, target: XCTUnwrap(model.lyricTrackTarget))
 
         XCTAssertEqual(model.lines.first?.text, "online")
-        XCTAssertNil(model.customLyricsSourceName)
+        XCTAssertNil(model.importedLyrics)
         XCTAssertNil(CustomLyricsStore.load(current.trackKey))
         model.stop()
+    }
+
+    func testPendingLyricActionsRespectTrackAndExportSnapshot() throws {
+        let storage = LifecycleLyricsStorage()
+        defer { storage.restore() }
+        let defaults = UserDefaults(suiteName: storage.suite)!
+        let a = track(title: "Track A")
+        let b = track(title: "Track B")
+        let importedA = CustomLyricsDocument(
+            sourceName: "A.lrc",
+            lines: [LyricLine(time: 1, text: "first")]
+        )
+        let importedB = CustomLyricsDocument(
+            sourceName: "B.lrc",
+            lines: [LyricLine(time: 2, text: "second")]
+        )
+        try CustomLyricsStore.save(importedA, for: a.trackKey)
+        try CustomLyricsStore.save(importedB, for: b.trackKey)
+        let newFile = storage.root.appendingPathComponent("A-new.lrc")
+        try Data("[00:02.50] replacement".utf8).write(to: newFile)
+        let model = makeLyricTestModel(tracks: [a, b, a], defaults: defaults)
+        model.start()
+        defer { model.stop() }
+        waitForLyrics { model.lines == importedA.lines }
+
+        let target = try XCTUnwrap(model.lyricTrackTarget)
+        let export = try XCTUnwrap(model.lyricsExportSnapshot())
+        var draft = try XCTUnwrap(model.makeLyricTimingDraft())
+        draft.setTime("1.25", at: 0)
+        waitForLyrics { model.lines == importedB.lines }
+
+        XCTAssertThrowsError(try model.importCustomLyrics(from: newFile, target: target)) {
+            XCTAssertEqual($0 as? LyricsFileError, .trackChanged)
+        }
+        XCTAssertThrowsError(try model.removeLocalLyrics(.imported, target: target)) {
+            XCTAssertEqual($0 as? LyricsFileError, .trackChanged)
+        }
+        XCTAssertThrowsError(try model.saveLyricTimingEdits(draft)) {
+            XCTAssertEqual($0 as? LyricsFileError, .trackChanged)
+        }
+        XCTAssertEqual(CustomLyricsStore.load(b.trackKey), importedB)
+        XCTAssertNil(CustomLyricsStore.load(b.trackKey, kind: .timingEdits))
+
+        let exportURL = storage.root.appendingPathComponent(export.suggestedFilename)
+        try export.write(to: exportURL)
+        XCTAssertEqual(exportURL.lastPathComponent, "Artist - Track A.lrc")
+        let contents = try String(contentsOf: exportURL, encoding: .utf8)
+        XCTAssertTrue(contents.contains("[ti:Track A]"))
+        XCTAssertEqual(LRCLIB.parseLRC(contents), importedA.lines)
+        waitForLyrics { model.lines == importedA.lines }
+        XCTAssertFalse(model.isCurrentLyricTrack(target))
+        XCTAssertThrowsError(try model.saveLyricTimingEdits(draft))
+        XCTAssertEqual(CustomLyricsStore.load(a.trackKey), importedA)
+        XCTAssertNil(CustomLyricsStore.load(a.trackKey, kind: .timingEdits))
+    }
+
+    func testManualOnlineSelectionAndTimingEditsLeaveImportedLyricsAvailableAfterRestart() throws {
+        let storage = LifecycleLyricsStorage()
+        defer { storage.restore() }
+        let defaults = UserDefaults(suiteName: storage.suite)!
+        let current = track(title: "Pinned mix")
+        let imported = CustomLyricsDocument(
+            sourceName: "custom.lrc",
+            lines: [
+                LyricLine(time: 1, text: "keep this"),
+                LyricLine(time: 3, text: "and this"),
+            ]
+        )
+        try CustomLyricsStore.save(imported, for: current.trackKey)
+        let online = LyricCandidate(
+            id: "manual",
+            title: current.title,
+            artist: "Alternate Artist",
+            album: current.album,
+            duration: current.duration,
+            lines: [LyricLine(time: 2, text: "online")]
+        )
+        let model = makeLyricTestModel(tracks: [current], defaults: defaults, candidates: [online])
+        model.start()
+        defer { model.stop() }
+        waitForLyrics { model.lyricVersion == .imported }
+        model.reloadLyricCandidates()
+        waitForLyrics { model.lyricCandidates == [online] }
+        XCTAssertEqual(model.lines, imported.lines)
+        XCTAssertNil(model.recommendedLyricCandidateID)
+
+        model.selectLyricCandidate(online.id)
+        XCTAssertEqual(model.lyricVersion, .online)
+        XCTAssertEqual(model.lines, online.lines)
+        XCTAssertEqual(CustomLyricsStore.load(current.trackKey), imported)
+        model.useLyricVersion(.imported)
+        XCTAssertEqual(model.lines, imported.lines)
+
+        var draft = try XCTUnwrap(model.makeLyricTimingDraft())
+        draft.setTime("4.5", at: 0)
+        XCTAssertEqual(model.lines, imported.lines)
+        XCTAssertNil(CustomLyricsStore.load(current.trackKey, kind: .timingEdits))
+        try model.saveLyricTimingEdits(draft)
+        XCTAssertEqual(model.lines.map(\.time), [3, 4.5])
+        XCTAssertEqual(model.lines.map(\.text), ["and this", "keep this"])
+        XCTAssertEqual(CustomLyricsStore.load(current.trackKey), imported)
+        model.stop()
+
+        let restarted = makeLyricTestModel(tracks: [current], defaults: defaults)
+        restarted.start()
+        defer { restarted.stop() }
+        waitForLyrics { restarted.lyricVersion == .timingEdits }
+        XCTAssertEqual(restarted.lines.map(\.time), [3, 4.5])
+        restarted.useLyricVersion(.online)
+        XCTAssertEqual(restarted.selectedLyricCandidateID, online.id)
+        XCTAssertEqual(restarted.lines, online.lines)
+        restarted.useLyricVersion(.imported)
+        XCTAssertEqual(restarted.lines, imported.lines)
+        try restarted.removeLocalLyrics(.timingEdits, target: XCTUnwrap(restarted.lyricTrackTarget))
+        XCTAssertEqual(restarted.lines, imported.lines)
+        XCTAssertNil(CustomLyricsStore.load(current.trackKey, kind: .timingEdits))
+    }
+
+    func testUncertainLyricSearchDoesNotPopulateOverlayOrCache() {
+        let storage = LifecycleLyricsStorage()
+        defer { storage.restore() }
+        let defaults = UserDefaults(suiteName: storage.suite)!
+        let current = track(title: "Same Title")
+        let cover = LyricCandidate(
+            id: "different-artist",
+            title: current.title,
+            artist: "Cover Artist",
+            album: current.album,
+            duration: 181,
+            lines: [LyricLine(time: 2, text: "cover")]
+        )
+        let model = makeLyricTestModel(tracks: [current], defaults: defaults, candidates: [cover])
+        model.start()
+        defer { model.stop() }
+        waitForLyrics { model.lyricCandidates == [cover] }
+
+        XCTAssertNil(model.selectedLyricCandidateID)
+        XCTAssertTrue(model.lines.isEmpty)
+        XCTAssertNil(LyricsCache.load(current.trackKey))
+
+        model.selectLyricCandidate(cover.id)
+        XCTAssertEqual(model.lines, cover.lines)
+        XCTAssertEqual(LyricsCache.selection(for: current.trackKey)?.candidateID, cover.id)
+    }
+
+    func testLegacyManualLyricChoiceRemainsAvailableOffline() throws {
+        let storage = LifecycleLyricsStorage()
+        defer { storage.restore() }
+        let defaults = UserDefaults(suiteName: storage.suite)!
+        let current = track(title: "Old Download")
+        let offlineLines = [LyricLine(time: 2, text: "saved")]
+        LyricsCache.save(offlineLines, for: current.trackKey)
+        let cacheFiles = try FileManager.default.contentsOfDirectory(
+            at: XCTUnwrap(LyricsCache.overrideDirectory),
+            includingPropertiesForKeys: nil
+        )
+        let legacyFile = try XCTUnwrap(cacheFiles.first)
+        let legacyData = try JSONEncoder().encode(offlineLines)
+        try legacyData.write(to: legacyFile, options: .atomic)
+
+        XCTAssertNil(LyricsCache.selection(for: current.trackKey))
+        XCTAssertEqual(try Data(contentsOf: legacyFile), legacyData)
+
+        var preferences = CompanionPreferences(defaults: defaults)
+        preferences.selectLyricCandidate("old-selection", for: current.trackKey)
+        let model = makeLyricTestModel(tracks: [current], defaults: defaults)
+        model.start()
+        defer { model.stop() }
+        waitForLyrics { model.lines == offlineLines }
+        XCTAssertEqual(model.selectedLyricCandidateID, "old-selection")
+        XCTAssertEqual(try Data(contentsOf: legacyFile), legacyData)
+    }
+
+    private func makeLyricTestModel(
+        tracks: [NowPlaying],
+        defaults: UserDefaults,
+        candidates: [LyricCandidate] = []
+    ) -> PlayerModel {
+        PlayerModel(
+            presenceController: DiscordPresenceController(publisher: LifecyclePresencePublisher()),
+            metadataResolver: ImmediateMetadataResolver(),
+            nowPlayingQuery: SequenceNowPlayingQuery(tracks: tracks),
+            artworkQuery: EmptyArtworkQuery(),
+            defaults: defaults,
+            lyricCandidatesQuery: { _, _ in candidates }
+        )
+    }
+
+    private func waitForLyrics(
+        file: StaticString = #filePath,
+        line: UInt = #line,
+        _ condition: () -> Bool
+    ) {
+        let deadline = Date().addingTimeInterval(5)
+        while !condition() && Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
+        XCTAssertTrue(condition(), file: file, line: line)
     }
 
     func testRomanizationPublishesOnlyTheNewestLyricSnapshot() {
@@ -230,16 +441,17 @@ final class PlayerModelLifecycleTests: XCTestCase {
             defaults: defaults
         )
 
+        let newestResult = expectation(description: "newest romanization published")
+        let observation = model.$romanizedLines.filter { !$0.isEmpty }.sink { lines in
+            XCTAssertEqual(lines, ["Privet mir"])
+            newestResult.fulfill()
+        }
         model.showsRomanizedLyrics = true
         model.lines = [LyricLine(time: 0, text: "안녕하세요")]
         model.lines = [LyricLine(time: 0, text: "Привет мир")]
 
-        let newestResult = expectation(description: "newest romanization published")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-            XCTAssertEqual(model.romanizedLines, ["Privet mir"])
-            newestResult.fulfill()
-        }
-        wait(for: [newestResult], timeout: 1)
+        wait(for: [newestResult], timeout: 5)
+        withExtendedLifetime(observation) {}
     }
 
     func testResetLyricLayersReturnsToOriginalOnlyAndPersists() {
@@ -339,12 +551,14 @@ final class PlayerModelLifecycleTests: XCTestCase {
         var configuration = DiscordPresenceConfiguration.standard
         configuration.showsWeeklyArtistCount = true
         model.applyDiscordPresenceConfiguration(configuration)
+        model.listeningHistory.enable()
         model.start()
 
         let checked = expectation(description: "local weekly count and privacy")
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
             XCTAssertEqual(model.discordPreviewWeeklyArtistCount, 1)
             XCTAssertTrue(publisher.activities.isEmpty)
+            XCTAssertEqual(model.listeningHistory.summary(for: .week).songs, 1)
 
             model.discordEnabled = true
             XCTAssertEqual(publisher.activities.last?.state, "Artist · 1 song this week")
@@ -353,6 +567,7 @@ final class PlayerModelLifecycleTests: XCTestCase {
             XCTAssertNil(model.discordPreviewWeeklyArtistCount)
             XCTAssertEqual(WeeklyListeningStore(defaults: defaults).count(for: current), 0)
             XCTAssertEqual(model.privateDiscordTrackCount, 1)
+            XCTAssertEqual(model.listeningHistory.summary(for: .month).songs, 0)
 
             model.setCurrentDiscordTrackPrivate(false)
             XCTAssertEqual(model.discordPreviewWeeklyArtistCount, 1)
@@ -422,6 +637,7 @@ final class PlayerModelLifecycleTests: XCTestCase {
             artworkQuery: EmptyArtworkQuery(),
             defaults: defaults
         )
+        unresolved.listeningHistory.enable()
         unresolved.applyDiscordPresenceConfiguration(configuration)
         unresolved.discordEnabled = true
         unresolved.start()
@@ -430,6 +646,7 @@ final class PlayerModelLifecycleTests: XCTestCase {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
             XCTAssertTrue(unresolvedPublisher.activities.isEmpty)
             XCTAssertNil(unresolved.discordPreviewWeeklyArtistCount)
+            XCTAssertEqual(unresolved.listeningHistory.summary(for: .week).songs, 0)
             XCTAssertEqual(WeeklyListeningStore(defaults: defaults).count(for: current), 0)
             unresolved.stop()
             checkedUnresolved.fulfill()
@@ -454,6 +671,7 @@ final class PlayerModelLifecycleTests: XCTestCase {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
             XCTAssertTrue(resolvedPublisher.activities.isEmpty)
             XCTAssertNil(resolved.discordPreviewWeeklyArtistCount)
+            XCTAssertEqual(resolved.listeningHistory.summary(for: .month).songs, 0)
             XCTAssertEqual(resolved.privateDiscordTrackCount, 1)
             XCTAssertFalse(CompanionPreferences(defaults: defaults).hasUnboundDiscordPrivateTracks)
             XCTAssertTrue(CompanionPreferences(defaults: defaults).isDiscordTrackPrivate(
@@ -556,6 +774,30 @@ final class PlayerModelLifecycleTests: XCTestCase {
             published.fulfill()
         }
         wait(for: [published], timeout: 2)
+    }
+}
+
+private struct LifecycleLyricsStorage {
+    let suite = "LifecycleLyricsTests.\(UUID().uuidString)"
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("LifecycleLyrics-\(UUID().uuidString)", isDirectory: true)
+
+    private let previousCache = LyricsCache.overrideDirectory
+    private let previousTranslations = LyricTranslationCache.overrideDirectory
+    private let previousLocalLyrics = CustomLyricsStore.overrideDirectory
+
+    init() {
+        LyricsCache.overrideDirectory = root.appendingPathComponent("downloads")
+        LyricTranslationCache.overrideDirectory = root.appendingPathComponent("translations")
+        CustomLyricsStore.overrideDirectory = root.appendingPathComponent("local")
+    }
+
+    func restore() {
+        LyricsCache.overrideDirectory = previousCache
+        LyricTranslationCache.overrideDirectory = previousTranslations
+        CustomLyricsStore.overrideDirectory = previousLocalLyrics
+        UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+        try? FileManager.default.removeItem(at: root)
     }
 }
 

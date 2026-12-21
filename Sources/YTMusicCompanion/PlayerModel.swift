@@ -36,7 +36,9 @@ final class PlayerModel: ObservableObject {
     @Published private(set) var selectedLyricCandidateID: String?
     @Published private(set) var isFetchingLyricCandidates = false
     @Published private(set) var lyricCandidateStatusMessage: String?
-    @Published private(set) var customLyricsSourceName: String?
+    @Published private(set) var lyricVersion: LyricVersion = .online
+    @Published private(set) var importedLyrics: CustomLyricsDocument?
+    @Published private(set) var timingEdits: CustomLyricsDocument?
     @Published private(set) var lyricsDiskCacheStatistics: LyricsCacheStatistics
     @Published private(set) var translationDiskCacheStatistics: LyricsCacheStatistics
     @Published private(set) var discordConnectionStatus: DiscordConnectionStatus
@@ -179,8 +181,10 @@ final class PlayerModel: ObservableObject {
     private let presenceController: DiscordPresenceController
     private let metadataResolver: TrackMetadataResolving
     private let metadataRetryInterval: TimeInterval
+    private let lyricCandidatesQuery: @Sendable (NowPlaying, CancellationToken) -> [LyricCandidate]?
     private let nowPlayingQuery: NowPlayingQuerying
     private let artworkQuery: NowPlayingArtworkQuerying
+    let listeningHistory: ListeningHistory
     private let weeklyListeningStore: WeeklyListeningStore
     private var preferences: CompanionPreferences
 
@@ -201,9 +205,22 @@ final class PlayerModel: ObservableObject {
 
     var hasNowPlaying: Bool { sourceNowPlaying != nil }
 
-    var hasCustomLyrics: Bool { customLyricsSourceName != nil }
-
     var canExportLyrics: Bool { hasNowPlaying && !lines.isEmpty }
+
+    var recommendedLyricCandidateID: String? {
+        guard let track = youtubeMusicNowPlaying ?? sourceNowPlaying else { return nil }
+        return LRCLIB.recommendedCandidate(in: lyricCandidates, for: track)?.id
+    }
+
+    var lyricTrackTarget: LyricTrackTarget? {
+        guard isStarted, let currentTrackKey, let lyricPlaybackID,
+              let track = displayNowPlaying ?? sourceNowPlaying else { return nil }
+        return LyricTrackTarget(
+            playbackID: lyricPlaybackID,
+            trackKey: currentTrackKey,
+            name: trackDescription(for: track)
+        )
+    }
 
     var visibleLyricLayerCount: Int {
         var count = 1
@@ -239,11 +256,9 @@ final class PlayerModel: ObservableObject {
         return text.isEmpty ? nil : text
     }
 
-    var suggestedLyricsFilename: String {
-        guard let track = displayNowPlaying ?? youtubeMusicNowPlaying ?? sourceNowPlaying else {
-            return "Lyrics.lrc"
-        }
-        return LyricsFileDocument.suggestedFilename(for: track)
+    func lyricsExportSnapshot() -> LyricsExportSnapshot? {
+        guard canExportLyrics, let track = displayNowPlaying ?? sourceNowPlaying else { return nil }
+        return LyricsExportSnapshot(track: track, lines: lines)
     }
 
     var isDiscordConfigured: Bool { presenceController.isConfigured }
@@ -281,7 +296,8 @@ final class PlayerModel: ObservableObject {
             elapsed: timelineElapsed,
             currentIndex: lineIndex,
             lines: lines,
-            trackDuration: duration
+            trackDuration: duration,
+            wordElapsed: timelineElapsed - leadTime
         )
     }
 
@@ -309,6 +325,7 @@ final class PlayerModel: ObservableObject {
     private var rate: Double = 1
 
     private var currentTrackKey: String?
+    private var lyricPlaybackID: UUID?
 
     // The most recent valid snapshot, so the menubar toggle can re-publish presence
     // without waiting for the next poll.
@@ -338,17 +355,10 @@ final class PlayerModel: ObservableObject {
     // actually corrected ever take a slot in `trackOffsets`.
     private var loadedOffset: Double = 0
 
-    // Synced lyrics already fetched this session, keyed by trackKey. Avoids
-    // re-hitting LRCLIB when the user replays or skips back to a track. A genuine
-    // "LRCLIB has no synced lyrics for this track" empty IS cached (so lyric-less
-    // tracks aren't refetched forever); a transient fetch failure (504/non-JSON/
-    // network) is NOT cached, so the next 1s poll retries and self-heals.
-    // Backed by `LyricsCache` on disk: a miss here falls through to the disk cache
-    // before any LRCLIB fetch. Only tracks we found *lyrics* for are written to disk
-    // (those never go stale); a genuine empty is kept in memory only, so a song that
-    // simply has no lyrics on LRCLIB *yet* (e.g. a new release) is re-checked next
-    // session instead of being cached empty forever.
-    private var lyricsCache = LRUCache<String, [LyricLine]>(
+    // Downloaded selections can be reused offline. The separate candidate cache
+    // remembers definitive empty lookups for this session and leaves failures
+    // uncached, so a transient error can be retried.
+    private var lyricsCache = LRUCache<String, SavedOnlineLyrics>(
         capacity: SessionCacheLimits.lyrics
     )
     private var lyricCandidateCache = LRUCache<String, [LyricCandidate]>(
@@ -374,17 +384,22 @@ final class PlayerModel: ObservableObject {
         artworkQuery: NowPlayingArtworkQuerying = DefaultNowPlayingArtworkQuery(),
         defaults: UserDefaults = .standard,
         mediaPriority: SystemMediaPriority? = nil,
-        metadataRetryInterval: TimeInterval = 15
+        metadataRetryInterval: TimeInterval = 15,
+        lyricCandidatesQuery: @escaping @Sendable (NowPlaying, CancellationToken) -> [LyricCandidate]? = {
+            LRCLIB.fetchCandidates(for: $0, cancellation: $1)
+        }
     ) {
         self.mediaPriority = mediaPriority
         let preferences = CompanionPreferences(defaults: defaults)
         self.presenceController = presenceController
         self.metadataResolver = metadataResolver
         self.metadataRetryInterval = metadataRetryInterval
+        self.lyricCandidatesQuery = lyricCandidatesQuery
         self.nowPlayingQuery = nowPlayingQuery
         self.artworkQuery = artworkQuery
         self.defaults = defaults
         self.preferences = preferences
+        listeningHistory = ListeningHistory(defaults: defaults)
         weeklyListeningStore = WeeklyListeningStore(defaults: defaults)
         overlayEnabled = defaults.object(forKey: Self.overlayEnabledKey) as? Bool ?? true
         discordEnabled = defaults.object(forKey: Self.discordEnabledKey) as? Bool ?? false
@@ -437,6 +452,7 @@ final class PlayerModel: ObservableObject {
                 || romanizationTask != nil || manualPresenceTimer != nil
         else { return }
         isStarted = false
+        lyricPlaybackID = nil
         mediaPriority?.release()
         pollTimer?.invalidate()
         pollTimer = nil
@@ -566,8 +582,11 @@ final class PlayerModel: ObservableObject {
         let sourceKey = source.trackKey
         if sourceKey != currentTrackKey {
             beginTrack(source, sourceKey: sourceKey)
-        } else if nowPlayingArtwork == nil, source.isPlaying {
-            loadArtwork(sourceKey: sourceKey)
+        } else {
+            if lyricPlaybackID == nil { lyricPlaybackID = UUID() }
+            if nowPlayingArtwork == nil, source.isPlaying {
+                loadArtwork(sourceKey: sourceKey)
+            }
         }
 
         if let metadata = metadataCache[sourceKey] {
@@ -615,13 +634,16 @@ final class PlayerModel: ObservableObject {
             commit(for: leaving)
         }
         currentTrackKey = nil
+        lyricPlaybackID = nil
         lines = []
         currentIndex = -1
         lyricCandidates = []
         selectedLyricCandidateID = nil
         isFetchingLyricCandidates = false
         lyricCandidateStatusMessage = nil
-        customLyricsSourceName = nil
+        lyricVersion = .online
+        importedLyrics = nil
+        timingEdits = nil
     }
 
     private func updatePlaybackClock(from source: NowPlaying) {
@@ -645,6 +667,7 @@ final class PlayerModel: ObservableObject {
         metadataRetryAfter.removeValue(forKey: sourceKey)
 
         currentTrackKey = sourceKey
+        lyricPlaybackID = UUID()
         activatedTrackKey = nil
         lastDiscordNowPlaying = nil
         latestYouTubeMusicSnapshot = nil
@@ -658,7 +681,9 @@ final class PlayerModel: ObservableObject {
         lyricCandidates = []
         selectedLyricCandidateID = nil
         lyricCandidateStatusMessage = nil
-        customLyricsSourceName = nil
+        lyricVersion = .online
+        importedLyrics = CustomLyricsStore.load(sourceKey)
+        timingEdits = CustomLyricsStore.load(sourceKey, kind: .timingEdits)
         isFetchingLyricCandidates = false
         isFetching = true
         if manualDiscordPresenceSession == nil {
@@ -748,7 +773,14 @@ final class PlayerModel: ObservableObject {
         }
         refreshSelectedMetadataOutputs()
 
-        guard activatedTrackKey != sourceKey else { return }
+        guard activatedTrackKey != sourceKey else {
+            if lyricVersion == .online, lines.isEmpty, recommendedLyricCandidateID != nil {
+                // A later playback sample may supply a duration that was absent
+                // when the cached candidates were first evaluated.
+                applyLyricCandidates(lyricCandidates, cacheKey: sourceKey)
+            }
+            return
+        }
         activatedTrackKey = sourceKey
         loadLyrics(for: youtubeMusicTrack ?? source, cacheKey: sourceKey)
     }
@@ -774,6 +806,9 @@ final class PlayerModel: ObservableObject {
         ) ?? source
         lastDiscordNowPlaying = discordTrack
         reconcileCurrentDiscordPrivacy(source: source, displayedTrack: discordTrack)
+        if listeningHistory.isEnabled && !isCurrentDiscordTrackPrivate && !shouldDeferDiscordActivityForPrivacy {
+            listeningHistory.record(source)
+        }
         let weeklyCount = weeklyArtistCount(for: discordTrack)
         if discordEnabled, manualDiscordPresenceSession == nil {
             if isCurrentDiscordTrackPrivate || shouldDeferDiscordActivityForPrivacy {
@@ -880,46 +915,50 @@ final class PlayerModel: ObservableObject {
     }
 
     private func loadLyrics(for track: NowPlaying, cacheKey: String) {
-        if let custom = CustomLyricsStore.load(cacheKey) {
-            applyCustomLyrics(custom)
-            isFetching = false
-            refreshRuntimeDiagnostics()
-            return
+        let preferredVersion = preferences.lyricVersion(for: cacheKey)
+            ?? (importedLyrics == nil ? .online : .imported)
+        if let candidates = lyricCandidateCache[cacheKey] {
+            lyricCandidates = candidates
         }
-        customLyricsSourceName = nil
+        if applyLocalLyrics(preferredVersion) { return }
+        loadOnlineLyrics(for: track, cacheKey: cacheKey)
+    }
 
+    private func loadOnlineLyrics(for track: NowPlaying, cacheKey: String) {
+        lyricVersion = .online
+        selectedLyricCandidateID = nil
+        currentIndex = -1
+        lines = []
         if let candidates = lyricCandidateCache[cacheKey] {
             applyLyricCandidates(candidates, cacheKey: cacheKey)
             isFetching = false
-            refreshRuntimeDiagnostics()
-            return
-        }
-
-        if let cached = lyricsCache[cacheKey] {
-            lines = cached
+        } else if let saved = savedOnlineLyrics(for: cacheKey) {
+            showSavedOnlineLyrics(saved)
             isFetching = false
-            lyricCandidateStatusMessage =
-                "Using saved lyrics. Refresh to load the available lyric choices."
-            refreshRuntimeDiagnostics()
-            return
+        } else {
+            isFetching = true
+            fetchLyricCandidates(for: track, cacheKey: cacheKey, preservesCurrentLines: false)
         }
+        refreshRuntimeDiagnostics()
+    }
 
-        // In-memory miss → try the disk cache before fetching. A track resolved in an
-        // earlier session loads instantly and offline. The source metadata key stays
-        // stable even when its displayed title was replaced with the page label.
-        if let disk = LyricsCache.load(cacheKey) {
-            lyricsCache[cacheKey] = disk
-            lines = disk
-            isFetching = false
-            lyricCandidateStatusMessage =
-                "Using saved lyrics. Refresh to load the available lyric choices."
-            refreshRuntimeDiagnostics()
-            return
-        }
+    private func savedOnlineLyrics(for cacheKey: String) -> SavedOnlineLyrics? {
+        if let selection = lyricsCache[cacheKey] { return selection }
+        let legacyCandidateID = preferences.selectedLyricCandidate(for: cacheKey)
+        guard let selection = LyricsCache.selection(
+            for: cacheKey,
+            legacyCandidateID: legacyCandidateID
+        ) else { return nil }
+        lyricsCache[cacheKey] = selection
+        return selection
+    }
 
-        lines = []
-        isFetching = true
-        fetchLyricCandidates(for: track, cacheKey: cacheKey, preservesCurrentLines: false)
+    private func showSavedOnlineLyrics(_ selection: SavedOnlineLyrics) {
+        selectedLyricCandidateID = selection.candidateID
+        lines = selection.lines
+        lyricCandidateStatusMessage =
+            "Using saved lyrics. Refresh to load the available lyric choices."
+        tick()
     }
 
     private func fetchLyricCandidates(
@@ -941,11 +980,9 @@ final class PlayerModel: ObservableObject {
             cancellation: cancellation
         )
         lyricsOperation = operation
+        let query = lyricCandidatesQuery
         let task = Task.detached(priority: .userInitiated) { [weak self] in
-            let fetched = LRCLIB.fetchCandidates(
-                for: track,
-                cancellation: cancellation
-            )
+            let fetched = query(track, cancellation)
             await self?.finishLyricCandidates(
                 fetched,
                 cacheKey: cacheKey,
@@ -986,29 +1023,32 @@ final class PlayerModel: ObservableObject {
 
     private func applyLyricCandidates(_ candidates: [LyricCandidate], cacheKey: String) {
         lyricCandidates = candidates
-        if hasCustomLyrics {
-            selectedLyricCandidateID = nil
-            lyricCandidateStatusMessage =
-                "Imported lyrics remain active until you choose an online version."
-            return
-        }
-        guard !candidates.isEmpty else {
-            selectedLyricCandidateID = nil
-            lines = []
-            lyricsCache[cacheKey] = []
-            lyricCandidateStatusMessage = "No synced lyric choices were found for this song."
-            return
-        }
+        lyricCandidateStatusMessage = nil
+        guard lyricVersion == .online else { return }
 
         let preferredID = preferences.selectedLyricCandidate(for: cacheKey)
-        let selected = candidates.first(where: { $0.id == preferredID }) ?? candidates[0]
-        selectedLyricCandidateID = selected.id
-        lines = selected.lines
-        lyricsCache[cacheKey] = selected.lines
-        LyricsCache.save(selected.lines, for: cacheKey)
-        lyricsDiskCacheStatistics = LyricsCache.statistics()
-        lyricCandidateStatusMessage = nil
-        tick()
+        if let preferred = candidates.first(where: { $0.id == preferredID }) {
+            showOnlineLyrics(preferred, cacheKey: cacheKey)
+            return
+        }
+        let saved = savedOnlineLyrics(for: cacheKey)
+        if let preferredID, let saved, saved.candidateID == preferredID {
+            showSavedOnlineLyrics(saved)
+            return
+        }
+        if let id = recommendedLyricCandidateID,
+           let recommended = candidates.first(where: { $0.id == id }) {
+            showOnlineLyrics(recommended, cacheKey: cacheKey)
+        } else if let saved {
+            showSavedOnlineLyrics(saved)
+        } else {
+            selectedLyricCandidateID = nil
+            lines = []
+            currentIndex = -1
+            lyricCandidateStatusMessage = candidates.isEmpty
+                ? "No synced lyric choices were found for this song."
+                : "No close match. Choose a lyric version to use it."
+        }
     }
 
     func selectLyricCandidate(_ candidateID: String) {
@@ -1017,16 +1057,32 @@ final class PlayerModel: ObservableObject {
             let selected = lyricCandidates.first(where: { $0.id == candidateID })
         else { return }
 
-        try? CustomLyricsStore.remove(for: cacheKey)
-        customLyricsSourceName = nil
+        preferences.selectLyricVersion(.online, for: cacheKey)
         preferences.selectLyricCandidate(candidateID, for: cacheKey)
-        selectedLyricCandidateID = candidateID
+        showOnlineLyrics(selected, cacheKey: cacheKey)
+    }
+
+    private func showOnlineLyrics(_ candidate: LyricCandidate, cacheKey: String) {
+        lyricVersion = .online
+        isFetching = false
+        selectedLyricCandidateID = candidate.id
         lyricCandidateStatusMessage = nil
-        lines = selected.lines
-        lyricsCache[cacheKey] = selected.lines
-        LyricsCache.save(selected.lines, for: cacheKey)
+        lines = candidate.lines
+        lyricsCache[cacheKey] = SavedOnlineLyrics(candidateID: candidate.id, lines: candidate.lines)
+        LyricsCache.save(candidate.lines, for: cacheKey, candidateID: candidate.id)
         lyricsDiskCacheStatistics = LyricsCache.statistics()
         tick()
+    }
+
+    func useLyricVersion(_ version: LyricVersion) {
+        guard version != lyricVersion, let cacheKey = currentTrackKey,
+              let track = youtubeMusicNowPlaying ?? sourceNowPlaying else { return }
+        if version == .online {
+            loadOnlineLyrics(for: track, cacheKey: cacheKey)
+        } else {
+            guard applyLocalLyrics(version) else { return }
+        }
+        preferences.selectLyricVersion(version, for: cacheKey)
     }
 
     func reloadLyricCandidates() {
@@ -1037,52 +1093,61 @@ final class PlayerModel: ObservableObject {
         fetchLyricCandidates(for: track, cacheKey: cacheKey, preservesCurrentLines: true)
     }
 
-    func importCustomLyrics(from url: URL) throws {
-        guard let cacheKey = currentTrackKey else {
-            throw LyricsFileError.noCurrentTrack
-        }
+    func isCurrentLyricTrack(_ target: LyricTrackTarget) -> Bool {
+        isStarted && currentTrackKey == target.trackKey && lyricPlaybackID == target.playbackID
+    }
+
+    func importCustomLyrics(from url: URL, target: LyricTrackTarget) throws {
+        guard isCurrentLyricTrack(target) else { throw LyricsFileError.trackChanged }
         let document = try LyricsFileDocument.imported(from: url)
-        try CustomLyricsStore.save(document, for: cacheKey)
-
-        lyricsOperation?.cancel()
-        lyricsOperation = nil
-        isFetching = false
-        isFetchingLyricCandidates = false
-        applyCustomLyrics(document)
-        refreshRuntimeDiagnostics()
+        try CustomLyricsStore.save(document, for: target.trackKey)
+        importedLyrics = document
+        preferences.selectLyricVersion(.imported, for: target.trackKey)
+        applyLocalLyrics(.imported)
     }
 
-    func exportCurrentLyrics(to url: URL) throws {
-        guard let track = displayNowPlaying ?? youtubeMusicNowPlaying ?? sourceNowPlaying else {
-            throw LyricsFileError.noCurrentTrack
-        }
-        try LyricsFileDocument.write(lines: lines, track: track, to: url)
+    func makeLyricTimingDraft() -> LyricTimingDraft? {
+        guard let target = lyricTrackTarget, !lines.isEmpty else { return nil }
+        return LyricTimingDraft(target: target, lines: lines)
     }
 
-    func removeCustomLyrics() throws {
-        guard
-            let cacheKey = currentTrackKey,
-            let track = youtubeMusicNowPlaying ?? sourceNowPlaying
-        else {
-            throw LyricsFileError.noCurrentTrack
-        }
+    func saveLyricTimingEdits(_ draft: LyricTimingDraft) throws {
+        guard isCurrentLyricTrack(draft.target) else { throw LyricsFileError.trackChanged }
+        let edited = try draft.sortedLines()
+        let document = CustomLyricsDocument(sourceName: "Timing Edits", lines: edited)
+        try CustomLyricsStore.save(document, for: draft.target.trackKey, kind: .timingEdits)
+        timingEdits = document
+        preferences.selectLyricVersion(.timingEdits, for: draft.target.trackKey)
+        applyLocalLyrics(.timingEdits)
+    }
 
-        try CustomLyricsStore.remove(for: cacheKey)
-        customLyricsSourceName = nil
+    func removeLocalLyrics(_ kind: CustomLyricsStore.Kind, target: LyricTrackTarget) throws {
+        guard isCurrentLyricTrack(target) else { throw LyricsFileError.trackChanged }
+        try CustomLyricsStore.remove(for: target.trackKey, kind: kind)
+        switch kind {
+        case .imported: importedLyrics = nil
+        case .timingEdits: timingEdits = nil
+        }
+        if lyricVersion == kind.version { useLyricVersion(.online) }
+    }
+
+    @discardableResult
+    private func applyLocalLyrics(_ version: LyricVersion) -> Bool {
+        let document: CustomLyricsDocument?
+        switch version {
+        case .online: return false
+        case .imported: document = importedLyrics
+        case .timingEdits: document = timingEdits
+        }
+        guard let document else { return false }
+        lyricVersion = version
         selectedLyricCandidateID = nil
         lyricCandidateStatusMessage = nil
-        lines = []
-        currentIndex = -1
-        loadLyrics(for: track, cacheKey: cacheKey)
-    }
-
-    private func applyCustomLyrics(_ document: CustomLyricsDocument) {
-        customLyricsSourceName = document.sourceName
-        selectedLyricCandidateID = nil
-        lyricCandidateStatusMessage =
-            "Using \(document.sourceName). Imported lyrics stay on this Mac."
         lines = document.lines
+        isFetching = false
         tick()
+        refreshRuntimeDiagnostics()
+        return true
     }
 
     /// Switch to a line slightly BEFORE its timestamp so it finishes gliding to
@@ -1138,6 +1203,7 @@ final class PlayerModel: ObservableObject {
         LyricsCache.clear()
         LyricTranslationCache.clear()
         lyricsCache = LRUCache(capacity: SessionCacheLimits.lyrics)
+        lyricCandidateCache = LRUCache(capacity: SessionCacheLimits.lyricCandidates)
         lyricsDiskCacheStatistics = LyricsCache.statistics()
         translationDiskCacheStatistics = LyricTranslationCache.statistics()
         refreshRuntimeDiagnostics()
@@ -1212,7 +1278,10 @@ final class PlayerModel: ObservableObject {
             sourceIdentifier: source.trackKey,
             aliases: aliases
         )
-        if isPrivate { weeklyListeningStore.remove(track: source) }
+        if isPrivate {
+            weeklyListeningStore.remove(track: source)
+            listeningHistory.remove(source)
+        }
         objectWillChange.send()
         guard manualDiscordPresenceSession == nil else { return }
         if isPrivate {
@@ -1323,6 +1392,7 @@ final class PlayerModel: ObservableObject {
             aliases: aliases
         )
         weeklyListeningStore.remove(track: source)
+        listeningHistory.remove(source)
     }
 
     private func discordPrivacyIdentifiers(for track: NowPlaying) -> [String] {

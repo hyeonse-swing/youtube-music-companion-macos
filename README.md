@@ -3,7 +3,9 @@
 A focused macOS menu-bar app for the installed YouTube Music web app. It:
 
 - Shows synchronized lyrics in a transparent, click-through overlay.
-- Displays enhanced LRC word-timed files without showing their timing tags in the lyric text.
+- Highlights words from enhanced LRC timing, lets you edit each line’s start time,
+  and remembers the chosen lyric source per song.
+- Offers an optional local dashboard for this week and this month.
 - Shows the exact YouTube Music cover supplied to macOS in the Now Playing panel.
 - Optionally publishes the current track, visually verified artwork, progress,
   and an exact YouTube Music song link to Discord Rich Presence.
@@ -82,8 +84,8 @@ version, build number, Discord configuration status, bundle identifier, and proj
   Interface changes apply immediately and are independent from the lyric
   translation target.
 - The **Appearance** section applies an overlay preset and its recommended type
-  size in one action. Karaoke progress estimates left-to-right character timing
-  from each LRC line timestamp because standard LRC files do not provide word timing.
+  size in one action. Karaoke uses embedded word timestamps when available.
+  Standard LRC and invalid word sequences fall back to progress estimated from line timing.
 - **Show romanization** works across writing systems and hides duplicate Latin
   output. A timing-compatible community lyric version is preferred when available;
   macOS language-aware pronunciation supplies readings for Japanese Kanji and
@@ -95,10 +97,24 @@ version, build number, Discord configuration status, bundle identifier, and proj
   **System translation** preserves Apple's output unchanged. Completed translations
   are cached per song, lyric version, target, and tone, and stale work is cancelled
   on track changes.
-- The **Local Lyrics** section imports or replaces a timestamped UTF-8 `.lrc`,
-  exports the currently active lyrics, and removes the imported copy only after
-  confirmation. Imported files are user-owned Application Support data and are
-  not removed by **Clear Saved Lyrics**.
+- Under **Lyrics → Local Lyrics**, import a timestamped UTF-8 `.lrc`. **Current source**
+  switches between **Online Lyrics**, **Imported Lyrics** and **Timing Edits**.
+  Selecting an online result keeps your imported copy. Use **Manage Local Lyrics**
+  to remove a specific local version after confirmation. **Clear Saved Lyrics**
+  keeps both local versions.
+- Online results are applied automatically only when normalized titles and artists
+  match and known durations differ by at most three seconds. Other results remain
+  available for manual selection. A previous manual choice still works offline.
+- Choose **Edit Lyric Timing…**, select a line and enter seconds, move by 0.05 s,
+  or choose **Use Current Position**. **Save Timing Edits** stores a separate copy
+  for this song. Moving a line also moves its word timestamps. The song’s overall
+  offset still applies. Cancel discards the draft.
+- Switching tracks cancels a pending import, removal or timing save. **Export Current…**
+  uses the filename and lyrics captured when the save panel opened, including
+  enhanced LRC word timestamps where available.
+- Under **Listening**, opt in to see unique songs, artists, active days and daily
+  song counts for this week or month. Weeks start on Monday in local time.
+  Replaying a song on multiple days counts it once in the period total.
 - The **Discord** settings tab has separate **Live** and **Manual** editors. Live
   mode supports presets, `{title}` / `{artist}` / `{album}` templates, pause
   retention, clickable card fields, and up to two buttons. Songs can be hidden
@@ -205,7 +221,11 @@ disabled. An Application ID is public; never put a bot token or client secret in
 - When enabled, Discord sharing sends the configured song fields, progress, links,
   and public artwork URL to the local Discord desktop client. Discord controls who
   can see the resulting activity. Manual presence publishes the content you enter.
-- Weekly counts are off by default. Opting in stores this week's artist and track
+- The local Listening dashboard is off by default and independent of Discord.
+  It retains daily sets of salted song and artist identifiers for the current week
+  and month on this Mac. Hidden tracks are excluded. Confirming **Turn Off and Erase**
+  deletes these statistics without changing Discord settings.
+- Discord weekly counts are off by default. Opting in stores this week's artist and track
   identifiers as salted hashes on this Mac. Hidden songs and manual activities
   are excluded. With Discord sharing off, counts stay local. Turning off the
   weekly option and applying the change clears its data.
@@ -287,8 +307,11 @@ DISCORD_CLIENT_ID=your_application_id .build/debug/YTMusicCompanion --discord
 - `LyricsFileDocument.swift` / `CustomLyricsStore.swift`: validated UTF-8 LRC
   import/export and per-song user-owned lyrics stored in Application Support.
 - `LyricsView.swift` / `OverlayStyle.swift`: overlay rendering and shared geometry.
-- `OverlayPresentation.swift`: persisted overlay presets and bounded line-progress
-  timing for the optional karaoke highlight.
+- `LyricTimingEditor.swift`: per-line timing drafts and track change handling.
+- `LyricWordCue.swift` / `OverlayPresentation.swift`: enhanced LRC timestamps,
+  karaoke progress and overlay presets.
+- `ListeningDashboard.swift` / `ListeningHistory.swift`: local listening totals,
+  day-level deduplication, retention and erasure.
 - `CompanionPreferences.swift` / `SettingsWindow.swift`: persisted user choices and
   a lazily-created native settings interface whose inactive sections are not rendered.
 - `AppLanguage.swift` / localized resources: supported-language resolution,

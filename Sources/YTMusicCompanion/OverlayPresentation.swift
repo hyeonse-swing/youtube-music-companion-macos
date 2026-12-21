@@ -76,10 +76,21 @@ enum LyricKaraokeTimeline {
         elapsed: Double,
         currentIndex: Int,
         lines: [LyricLine],
-        trackDuration: Double
+        trackDuration: Double,
+        wordElapsed: Double? = nil
     ) -> Double {
         guard lines.indices.contains(currentIndex) else { return 0 }
         let start = lines[currentIndex].time
+        let line = lines[currentIndex]
+        if let cues = line.words, !cues.isEmpty, !line.text.isEmpty {
+            // A timed word lights up as a unit. The line transition's visual
+            // lead time must not make the next word light up early.
+            let sinceStart = (wordElapsed ?? elapsed) - start
+            guard let active = cues.lastIndex(where: { $0.offset <= sinceStart + 0.000_001 }) else { return 0 }
+            let end = cues.indices.contains(active + 1) ? cues[active + 1].character : line.text.count
+            let fraction = Double(end) / Double(line.text.count)
+            return min(1, max(0, fraction.nextUp))
+        }
         guard elapsed > start else { return 0 }
 
         let nextStart = lines.indices.contains(currentIndex + 1)

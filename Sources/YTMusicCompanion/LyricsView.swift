@@ -254,7 +254,7 @@ private struct KaraokeProgressText: View {
             lyricText(AttributedString(text))
                 .foregroundStyle(.white)
         } else {
-            TimelineView(.periodic(from: .now, by: 1.0 / 10.0)) { context in
+            TimelineView(.periodic(from: .now, by: 1.0 / 24.0)) { context in
                 lyricText(
                     highlightedText(
                         progress: model.karaokeProgress(
