@@ -6,12 +6,6 @@ import Foundation
 /// playback timing reliably, but Chrome can publish an English-only title there
 /// while the page displays the original and English labels together.
 final class YouTubeMusicPageMetadataResolver: TrackMetadataResolving, @unchecked Sendable {
-    private let promptsForAccessibilityPermission: Bool
-
-    init(promptsForAccessibilityPermission: Bool = true) {
-        self.promptsForAccessibilityPermission = promptsForAccessibilityPermission
-    }
-
     func resolve(for track: NowPlaying) -> TrackMetadata? {
         resolve(for: track, cancellation: CancellationToken())
     }
@@ -19,9 +13,7 @@ final class YouTubeMusicPageMetadataResolver: TrackMetadataResolving, @unchecked
     func resolve(for track: NowPlaying, cancellation: CancellationToken) -> TrackMetadata? {
         guard !cancellation.isCancelled else { return nil }
         guard track.sourcePID > 0 else { return nil }
-        guard AccessibilityPermission.ensureGranted(
-            promptingOnce: promptsForAccessibilityPermission
-        ) else { return nil }
+        guard AccessibilityPermission.isGranted else { return nil }
         guard let snapshot = YouTubeMusicAccessibility.snapshot(
             pid: track.sourcePID,
             sourceTitle: track.title,
@@ -97,25 +89,7 @@ final class YouTubeMusicPageMetadataResolver: TrackMetadataResolving, @unchecked
 }
 
 enum AccessibilityPermission {
-    private static let lock = NSLock()
-    private static var hasPrompted = false
-
     static var isGranted: Bool { AXIsProcessTrusted() }
-
-    static func ensureGranted(promptingOnce shouldPrompt: Bool) -> Bool {
-        if isGranted { return true }
-
-        let prompt = lock.withLock { () -> Bool in
-            guard shouldPrompt, !hasPrompted else { return false }
-            hasPrompted = true
-            return true
-        }
-        guard prompt else { return false }
-
-        let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
-        AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
-        return false
-    }
 
     @MainActor
     static func requestFromMenu() {

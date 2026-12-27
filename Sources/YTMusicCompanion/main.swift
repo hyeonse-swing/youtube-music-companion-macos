@@ -295,9 +295,7 @@ if CommandLine.arguments.contains("--now-page") ||
         print("NOW → nothing playing")
         exit(1)
     }
-    let pageMetadata = YouTubeMusicPageMetadataResolver(
-        promptsForAccessibilityPermission: false
-    ).resolve(for: source)
+    let pageMetadata = YouTubeMusicPageMetadataResolver().resolve(for: source)
     let metadata = pageMetadata ?? source.metadata
     print("SOURCE   → \(source.artist) — \(source.title) [\(source.album)]")
     print("DISPLAY  → \(metadata.artist) — \(metadata.title) [\(metadata.album)]")
@@ -331,9 +329,7 @@ if CommandLine.arguments.contains("--now-artwork") {
         print("DISCORD → no current track")
         exit(1)
     }
-    let metadata = YouTubeMusicPageMetadataResolver(
-        promptsForAccessibilityPermission: false
-    ).resolve(for: source) ?? source.metadata
+    let metadata = YouTubeMusicPageMetadataResolver().resolve(for: source) ?? source.metadata
     let display = source.applying(metadata)
     let candidates = ITunesArtworkCatalog().candidateURLs(for: display)
     print("CATALOG → \(candidates.count) plausible public cover(s)")

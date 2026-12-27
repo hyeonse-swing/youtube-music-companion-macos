@@ -311,6 +311,7 @@ final class PlayerModelLifecycleTests: XCTestCase {
         model.start()
         defer { model.stop() }
         waitForLyrics { model.lyricVersion == .imported }
+        model.setOnlineLyricsEnabled(true)
         model.reloadLyricCandidates()
         waitForLyrics { model.lyricCandidates == [online] }
         XCTAssertEqual(model.lines, imported.lines)
@@ -364,6 +365,7 @@ final class PlayerModelLifecycleTests: XCTestCase {
         let model = makeLyricTestModel(tracks: [current], defaults: defaults, candidates: [cover])
         model.start()
         defer { model.stop() }
+        model.setOnlineLyricsEnabled(true)
         waitForLyrics { model.lyricCandidates == [cover] }
 
         XCTAssertNil(model.selectedLyricCandidateID)
@@ -373,6 +375,52 @@ final class PlayerModelLifecycleTests: XCTestCase {
         model.selectLyricCandidate(cover.id)
         XCTAssertEqual(model.lines, cover.lines)
         XCTAssertEqual(LyricsCache.selection(for: current.trackKey)?.candidateID, cover.id)
+    }
+
+    func testOnlineLyricsRequireOptInAndDiscardAnInFlightResultWhenDisabled() {
+        let storage = LifecycleLyricsStorage()
+        defer { storage.restore() }
+        let defaults = UserDefaults(suiteName: storage.suite)!
+        let current = track(title: "Uncached track")
+        let releaseResponse = DispatchSemaphore(value: 0)
+        let requestStarted = expectation(description: "Lookup starts after enabling")
+        let requestFinished = expectation(description: "Cancelled lookup returns")
+        let model = PlayerModel(
+            presenceController: DiscordPresenceController(publisher: LifecyclePresencePublisher()),
+            metadataResolver: ImmediateMetadataResolver(),
+            nowPlayingQuery: SequenceNowPlayingQuery(tracks: [current]),
+            artworkQuery: EmptyArtworkQuery(),
+            defaults: defaults,
+            lyricCandidatesQuery: { _, cancellation in
+                requestStarted.fulfill()
+                guard releaseResponse.wait(timeout: .now() + 5) == .success else { return nil }
+                XCTAssertTrue(cancellation.isCancelled)
+                requestFinished.fulfill()
+                return [LyricCandidate(
+                    id: "late", title: current.title, artist: current.artist, album: current.album,
+                    duration: current.duration, lines: [LyricLine(time: 3, text: "fixture")]
+                )]
+            }
+        )
+        model.start()
+        defer { model.stop() }
+        waitForLyrics { model.hasNowPlaying && model.lyricCandidateStatusMessage != nil }
+        XCTAssertFalse(model.onlineLyricsEnabled)
+        XCTAssertFalse(model.isFetchingLyricCandidates)
+        model.reloadLyricCandidates()
+        XCTAssertFalse(model.isFetchingLyricCandidates)
+
+        model.setOnlineLyricsEnabled(true)
+        wait(for: [requestStarted], timeout: 5)
+        XCTAssertTrue(CompanionPreferences(defaults: defaults).onlineLyricsEnabled)
+        model.setOnlineLyricsEnabled(false)
+        releaseResponse.signal()
+        wait(for: [requestFinished], timeout: 5)
+        XCTAssertFalse(CompanionPreferences(defaults: defaults).onlineLyricsEnabled)
+        XCTAssertFalse(model.isFetchingLyricCandidates)
+        XCTAssertTrue(model.lyricCandidates.isEmpty)
+        XCTAssertTrue(model.lines.isEmpty)
+        XCTAssertNil(LyricsCache.load(current.trackKey))
     }
 
     func testLegacyManualLyricChoiceRemainsAvailableOffline() throws {

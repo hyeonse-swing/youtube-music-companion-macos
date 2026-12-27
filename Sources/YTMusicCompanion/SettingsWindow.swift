@@ -145,6 +145,19 @@ private struct LyricsSettingsView: View {
 
     var body: some View {
         Form {
+            Section(localized("Online Lyric Lookup")) {
+                Toggle(
+                    localized("Allow online lyric lookup"),
+                    isOn: Binding(
+                        get: { model.onlineLyricsEnabled },
+                        set: { model.setOnlineLyricsEnabled($0) }
+                    )
+                )
+                Text(localized("When enabled, song title, artist, album, and duration may be sent to LRCLIB. Your IP address is visible to that service. Saved and imported lyrics work with lookup off."))
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+
             Section("Appearance") {
                 Picker(
                     "Overlay preset",
@@ -512,7 +525,7 @@ private struct LyricsSettingsView: View {
                 ) {
                     model.reloadLyricCandidates()
                 }
-                    .disabled(model.isFetchingLyricCandidates)
+                    .disabled(model.isFetchingLyricCandidates || !model.onlineLyricsEnabled)
             }
             .frame(maxWidth: .infinity, minHeight: 180)
         } else {
@@ -530,7 +543,7 @@ private struct LyricsSettingsView: View {
                         ProgressView().controlSize(.small)
                     }
                     Button("Refresh") { model.reloadLyricCandidates() }
-                        .disabled(model.isFetchingLyricCandidates)
+                        .disabled(model.isFetchingLyricCandidates || !model.onlineLyricsEnabled)
                 }
 
                 List(selection: lyricSelection) {

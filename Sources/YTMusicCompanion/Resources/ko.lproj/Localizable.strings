@@ -345,3 +345,8 @@
 "−0.05 s" = "−0.05초";
 "+0.05 s" = "+0.05초";
 "Remove" = "삭제";
+
+"Online Lyric Lookup" = "온라인 가사 검색";
+"Allow online lyric lookup" = "온라인 가사 검색 허용";
+"When enabled, song title, artist, album, and duration may be sent to LRCLIB. Your IP address is visible to that service. Saved and imported lyrics work with lookup off." = "허용하면 곡 제목, 가수, 앨범, 재생 길이가 LRCLIB로 전송될 수 있습니다. 해당 서비스는 IP 주소를 볼 수 있습니다. 검색을 꺼도 저장하거나 가져온 가사를 사용할 수 있습니다.";
+"Online lyric lookup is off. Import lyrics or enable lookup in Settings." = "온라인 가사 검색이 꺼져 있습니다. 가사를 가져오거나 설정에서 검색을 허용하세요.";

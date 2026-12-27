@@ -212,12 +212,15 @@ disabled. An Application ID is public; never put a bot token or client secret in
 ## Privacy and security
 
 - Playback metadata and artwork are read locally from the installed YouTube Music
-  app. Optional Accessibility access reads its visible player-bar labels and song
-  URL. The app does not require your Google password or browser cookies.
-- Online lyric lookup sends song metadata, such as title, artist, album, and
-  duration, to LRCLIB. Discord artwork matching searches Apple's iTunes catalog
-  and downloads candidate covers. Those services receive ordinary network requests,
-  including your IP address; disabling Discord does not disable online lyrics.
+  app. You can request optional Accessibility access in the app to read the exact
+  player-bar labels and song URL. Automatic playback checks never prompt for access.
+  The app does not require your Google password or browser cookies.
+- Online lyric lookup is off until you turn on **Allow online lyric lookup** in
+  **Settings → Lyrics**. When enabled, an uncached lookup may send the title, artist,
+  album, duration, and your IP address to LRCLIB. Turning lookup off cancels pending
+  work and blocks future lookups. It cannot recall data already sent. Imported, edited, and saved lyrics
+  remain available. Discord artwork matching uses Apple's iTunes catalog and can
+  contact cover image hosts when Discord sharing is enabled.
 - When enabled, Discord sharing sends the configured song fields, progress, links,
   and public artwork URL to the local Discord desktop client. Discord controls who
   can see the resulting activity. Manual presence publishes the content you enter.
@@ -337,8 +340,11 @@ open YTMusicCompanion.app
 ```
 
 The generated Universal app contains native Apple Silicon and Intel code and is
-ad-hoc signed for local use. Distribution to other Macs requires a Developer ID
-signature and notarization.
+ad-hoc signed unless you explicitly set `YTMC_CODESIGN_IDENTITY`. For a notarized
+public build, select your personal `Developer ID Application: …` identity. The
+script applies a timestamp and hardened runtime, then verifies the bundle. Submit
+the archive, staple the accepted ticket to the app, and regenerate the ZIP and
+checksum. [Apple’s notarization guide](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution).
 The release build also runs a standalone resource check so the installed app does
 not depend on the source checkout or SwiftPM build directory remaining on disk.
 

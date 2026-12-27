@@ -36,6 +36,7 @@ final class PlayerModel: ObservableObject {
     @Published private(set) var selectedLyricCandidateID: String?
     @Published private(set) var isFetchingLyricCandidates = false
     @Published private(set) var lyricCandidateStatusMessage: String?
+    @Published private(set) var onlineLyricsEnabled: Bool
     @Published private(set) var lyricVersion: LyricVersion = .online
     @Published private(set) var importedLyrics: CustomLyricsDocument?
     @Published private(set) var timingEdits: CustomLyricsDocument?
@@ -404,6 +405,7 @@ final class PlayerModel: ObservableObject {
         overlayEnabled = defaults.object(forKey: Self.overlayEnabledKey) as? Bool ?? true
         discordEnabled = defaults.object(forKey: Self.discordEnabledKey) as? Bool ?? false
         lyricsFontSize = preferences.lyricsFontSize
+        onlineLyricsEnabled = preferences.onlineLyricsEnabled
         overlayPreset = preferences.overlayPreset
         karaokeModeEnabled = preferences.karaokeModeEnabled
         showsRomanizedLyrics = preferences.showsRomanizedLyrics
@@ -935,11 +937,36 @@ final class PlayerModel: ObservableObject {
         } else if let saved = savedOnlineLyrics(for: cacheKey) {
             showSavedOnlineLyrics(saved)
             isFetching = false
-        } else {
-            isFetching = true
+        } else if onlineLyricsEnabled {
             fetchLyricCandidates(for: track, cacheKey: cacheKey, preservesCurrentLines: false)
+        } else {
+            isFetching = false
+            lyricCandidateStatusMessage = "Online lyric lookup is off. Import lyrics or enable lookup in Settings."
         }
         refreshRuntimeDiagnostics()
+    }
+
+    func setOnlineLyricsEnabled(_ enabled: Bool) {
+        guard enabled != onlineLyricsEnabled else { return }
+        preferences.onlineLyricsEnabled = enabled
+        onlineLyricsEnabled = enabled
+        if !enabled {
+            let cancelledLookup = lyricsOperation != nil
+            lyricsOperation?.cancel()
+            lyricsOperation = nil
+            isFetchingLyricCandidates = false
+            if lyricVersion == .online && (cancelledLookup || lines.isEmpty) {
+                isFetching = false
+                if lines.isEmpty {
+                    lyricCandidateStatusMessage = "Online lyric lookup is off. Import lyrics or enable lookup in Settings."
+                }
+            }
+            refreshRuntimeDiagnostics()
+        } else if lyricVersion == .online && lines.isEmpty,
+                  let track = youtubeMusicNowPlaying ?? sourceNowPlaying,
+                  let cacheKey = currentTrackKey {
+            loadOnlineLyrics(for: track, cacheKey: cacheKey)
+        }
     }
 
     private func savedOnlineLyrics(for cacheKey: String) -> SavedOnlineLyrics? {
@@ -966,6 +993,7 @@ final class PlayerModel: ObservableObject {
         cacheKey: String,
         preservesCurrentLines: Bool
     ) {
+        guard onlineLyricsEnabled else { return }
         if lyricsOperation?.key == cacheKey { return }
         lyricsOperation?.cancel()
         isFetchingLyricCandidates = true
@@ -982,6 +1010,7 @@ final class PlayerModel: ObservableObject {
         lyricsOperation = operation
         let query = lyricCandidatesQuery
         let task = Task.detached(priority: .userInitiated) { [weak self] in
+            guard !Task.isCancelled, !cancellation.isCancelled else { return }
             let fetched = query(track, cancellation)
             await self?.finishLyricCandidates(
                 fetched,
@@ -1000,7 +1029,7 @@ final class PlayerModel: ObservableObject {
         operationID: UUID,
         wasCancelled: Bool
     ) {
-        guard lyricsOperation?.id == operationID else { return }
+        guard onlineLyricsEnabled, lyricsOperation?.id == operationID else { return }
         lyricsOperation = nil
         refreshRuntimeDiagnostics()
         guard !wasCancelled, cacheKey == currentTrackKey else { return }

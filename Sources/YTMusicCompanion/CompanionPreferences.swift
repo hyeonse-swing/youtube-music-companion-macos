@@ -45,6 +45,7 @@ struct CompanionPreferences {
     static let maximumLyricsFontSize = 52.0
 
     private static let lyricsFontSizeKey = "lyricsFontSize"
+    private static let onlineLyricsEnabledKey = "onlineLyricsEnabled"
     private static let overlayPresetKey = "overlayPreset"
     private static let karaokeModeEnabledKey = "karaokeModeEnabled"
     private static let showsRomanizedLyricsKey = "showsRomanizedLyrics"
@@ -90,6 +91,10 @@ struct CompanionPreferences {
             lyricsFontSize = Self.clampLyricsFontSize(lyricsFontSize)
             defaults.set(lyricsFontSize, forKey: Self.lyricsFontSizeKey)
         }
+    }
+
+    var onlineLyricsEnabled: Bool {
+        didSet { defaults.set(onlineLyricsEnabled, forKey: Self.onlineLyricsEnabledKey) }
     }
 
     var overlayPreset: OverlayPreset {
@@ -217,6 +222,7 @@ struct CompanionPreferences {
         lyricsFontSize = Self.clampLyricsFontSize(
             storedFontSize ?? Self.defaultLyricsFontSize
         )
+        onlineLyricsEnabled = defaults.bool(forKey: Self.onlineLyricsEnabledKey)
         overlayPreset = OverlayPreset(
             rawValue: defaults.string(forKey: Self.overlayPresetKey) ?? ""
         ) ?? .balanced
